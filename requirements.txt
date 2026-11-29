@@ -1,4 +1,4 @@
-certifi==2026.10.23
+certifi==2026.11.20
 cryptography==50.0.2
 filelock==4.2.12
 google-auth==2.63.1
@@ -7,4 +7,4 @@ idna==3.20
 packaging==26.3
 pip==26.3
 PyMySQL==1.2.4
-virtualenv==21.15.9
+virtualenv==21.15.12
