@@ -19,17 +19,24 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Callable
 from functools import partial
+import json
 import logging
 import os
 import random
+import re
 import socket
 import ssl
+from threading import Event
 from threading import Thread
 import time
 from types import TracebackType
 from typing import Any
+import urllib.parse
 
 import google.auth
+from google.auth import external_account
+from google.auth import external_account_authorized_user
+from google.auth import impersonated_credentials
 from google.auth.credentials import Credentials
 from google.auth.credentials import with_scopes_if_required
 
@@ -65,6 +72,183 @@ SERVER_PROXY_PORT = 3307
 _DEFAULT_SCHEME = "https://"
 _DEFAULT_UNIVERSE_DOMAIN = "googleapis.com"
 _SQLADMIN_HOST_TEMPLATE = "sqladmin.{universe_domain}"
+_UNIVERSE_DOMAIN_RE = re.compile(r"^[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*$")
+_GCLOUD_ENV_CRED_SUFFIX = (
+    " file via the GOOGLE_APPLICATION_CREDENTIALS environment variable"
+)
+
+
+def _validate_universe_domain_str(universe_domain: Any) -> str:
+    """Validates that a universe_domain value is a non-empty ASCII domain string."""
+    if not isinstance(universe_domain, str) or not _UNIVERSE_DOMAIN_RE.fullmatch(
+        universe_domain
+    ):
+        raise ValueError("universe_domain must be a valid non-empty domain string.")
+    return universe_domain
+
+
+def _has_matching_universe_host(url: Any, universe_domain: str) -> bool:
+    """Checks whether an HTTPS URL's host is a subdomain of universe_domain."""
+    if not isinstance(url, str) or not url or "#" in url:
+        return False
+    try:
+        parsed = urllib.parse.urlparse(url)
+        if parsed.scheme.lower() != "https" or "@" in parsed.netloc:
+            return False
+        host = parsed.hostname
+        if not host:
+            return False
+        pattern = re.compile(
+            rf"^(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)+{re.escape(universe_domain.lower())}$"
+        )
+        return bool(pattern.fullmatch(host.lower()))
+    except ValueError:
+        return False
+
+
+def _extract_adc_file_path(cred_file_path: Any) -> str | None:
+    """Extracts the underlying file path from google-auth's _cred_file_path attribute."""
+    if not isinstance(cred_file_path, str) or not cred_file_path:
+        return None
+    candidate = cred_file_path.removesuffix(_GCLOUD_ENV_CRED_SUFFIX)
+    return candidate if os.path.isfile(candidate) else None
+
+
+def _validate_impersonated_adc_file(
+    creds: impersonated_credentials.Credentials, target_universe: str
+) -> impersonated_credentials.Credentials:
+    """Validates and normalizes impersonated_service_account ADC files before scoping/refresh."""
+    adc_path = _extract_adc_file_path(getattr(creds, "_cred_file_path", None))
+    if adc_path is None:
+        return creds
+    with open(adc_path, encoding="utf-8") as fh:
+        info = json.load(fh)
+    if not isinstance(info, dict) or info.get("type") != "impersonated_service_account":
+        return creds
+
+    top_universe = info.get("universe_domain")
+    source_info = info.get("source_credentials")
+    source_universe = (
+        source_info.get("universe_domain") if isinstance(source_info, dict) else None
+    )
+    if top_universe is not None:
+        _validate_universe_domain_str(top_universe)
+    if source_universe is not None:
+        _validate_universe_domain_str(source_universe)
+    if (
+        top_universe is not None
+        and source_universe is not None
+        and top_universe.lower() != source_universe.lower()
+    ):
+        raise ValueError(
+            "Conflicting universe_domain values in impersonated credentials "
+            f"({top_universe} vs {source_universe})."
+        )
+    effective_universe = source_universe or top_universe or _DEFAULT_UNIVERSE_DOMAIN
+    if effective_universe.lower() != target_universe.lower():
+        raise ValueError(
+            f"The configured universe domain ({target_universe}) does "
+            "not match the universe domain found in the credentials "
+            f"({effective_universe}). If you haven't configured the "
+            "universe domain explicitly, `googleapis.com` is the default."
+        )
+    impersonation_url = info.get("service_account_impersonation_url")
+    if impersonation_url is not None and not _has_matching_universe_host(
+        impersonation_url, target_universe
+    ):
+        raise ValueError(
+            "The service_account_impersonation_url host does not match "
+            f"the configured universe domain ({target_universe})."
+        )
+    cred_universe = getattr(creds, "universe_domain", None)
+    if (
+        top_universe is not None
+        and source_universe is None
+        and isinstance(source_info, dict)
+        and (
+            not isinstance(cred_universe, str)
+            or cred_universe.lower() != top_universe.lower()
+        )
+    ):
+        patched_info = {
+            **info,
+            "source_credentials": {
+                **source_info,
+                "universe_domain": top_universe,
+            },
+        }
+        reloaded = (
+            impersonated_credentials.Credentials.from_impersonated_service_account_info(
+                patched_info, scopes=getattr(creds, "_target_scopes", None)
+            )
+        )
+        iam_override = getattr(creds, "_iam_endpoint_override", None)
+        if iam_override is not None:
+            reloaded._iam_endpoint_override = iam_override
+        if creds.quota_project_id:
+            reloaded = reloaded.with_quota_project(creds.quota_project_id)
+        reloaded._cred_file_path = creds._cred_file_path
+        creds = reloaded
+    return creds
+
+
+def _validate_and_normalize_credentials(
+    creds: Credentials,
+    universe_domain: str,
+    _seen: set[int] | None = None,
+) -> Credentials:
+    """Validates credential endpoints and normalizes impersonated ADC universe_domain."""
+    target_universe = _validate_universe_domain_str(universe_domain)
+    if _seen is None:
+        _seen = set()
+    cred_id = id(creds)
+    if cred_id in _seen:
+        return creds
+    _seen.add(cred_id)
+
+    if isinstance(creds, impersonated_credentials.Credentials):
+        creds = _validate_impersonated_adc_file(creds, target_universe)
+        iam_override = getattr(creds, "_iam_endpoint_override", None)
+        if iam_override is not None and not _has_matching_universe_host(
+            iam_override, target_universe
+        ):
+            raise ValueError(
+                "The impersonated credentials iam_endpoint_override host does not "
+                f"match the configured universe domain ({target_universe})."
+            )
+        source_creds = getattr(creds, "_source_credentials", None)
+        if isinstance(source_creds, Credentials):
+            source_cred_univ = getattr(source_creds, "universe_domain", None)
+            if isinstance(source_cred_univ, str):
+                _validate_universe_domain_str(source_cred_univ)
+                if source_cred_univ.lower() != target_universe.lower():
+                    raise ValueError(
+                        f"The configured universe domain ({target_universe}) does not "
+                        "match the universe domain found in source_credentials "
+                        f"({source_cred_univ})."
+                    )
+            _validate_and_normalize_credentials(
+                source_creds, target_universe, _seen=_seen
+            )
+    elif isinstance(creds, external_account.Credentials):
+        token_url = getattr(creds, "_token_url", None)
+        impersonation_url = getattr(creds, "_service_account_impersonation_url", None)
+        if not _has_matching_universe_host(token_url, target_universe) or (
+            impersonation_url
+            and not _has_matching_universe_host(impersonation_url, target_universe)
+        ):
+            raise ValueError(
+                "External account credentials configured with a non-matching "
+                "endpoint host require a matching universe_domain."
+            )
+    elif isinstance(creds, external_account_authorized_user.Credentials):
+        token_url = getattr(creds, "_token_url", None)
+        if token_url and not _has_matching_universe_host(token_url, target_universe):
+            raise ValueError(
+                "External account credentials configured with a non-matching "
+                "endpoint host require a matching universe_domain."
+            )
+    return creds
 
 
 class SqlDataConnState:
@@ -200,37 +384,16 @@ class Connector:
         if isinstance(refresh_strategy, str):
             refresh_strategy = RefreshStrategy._from_str(refresh_strategy)
         self._refresh_strategy = refresh_strategy
-        # if event loop is given, use for background tasks
-        if loop:
-            self._loop: asyncio.AbstractEventLoop = loop
-            self._thread: Thread | None = None
-            # if lazy refresh is specified we should lazy init keys
-            if self._refresh_strategy == RefreshStrategy.LAZY:
-                self._keys: asyncio.Future | None = None
-            else:
-                self._keys = loop.create_task(generate_keys())
-        # if no event loop is given, spin up new loop in background thread
-        else:
-            self._loop = asyncio.new_event_loop()
-            self._thread = Thread(target=self._loop.run_forever, daemon=True)
-            self._thread.start()
-            # if lazy refresh is specified we should lazy init keys
-            if self._refresh_strategy == RefreshStrategy.LAZY:
-                self._keys = None
-            else:
-                self._keys = asyncio.wrap_future(
-                    asyncio.run_coroutine_threadsafe(generate_keys(), self._loop),
-                    loop=self._loop,
-                )
-        # initialize dict to store caches, key is a tuple consisting of instance
-        # connection name string and enable_iam_auth boolean flag
-        self._cache: dict[tuple[str, bool], MonitoredCache] = {}
-        self._client: CloudSQLClient | None = None
-        self._closed: bool = False
+        # if ip_type is str, convert to IPTypes enum
+        if isinstance(ip_type, str):
+            ip_type = IPTypes._from_str(ip_type)
+        self._ip_type = ip_type
 
-        # initialize credentials
+        # Resolve credentials without scoping first so google.auth.default()
+        # does not trigger external_account.Credentials.get_project_id()
+        # before universe_domain and endpoint-host validation.
         scopes = ["https://www.googleapis.com/auth/sqlservice.admin"]
-        if credentials:
+        if credentials is not None:
             # verify custom credentials are proper type
             # and atleast base class of google.auth.credentials
             if not isinstance(credentials, Credentials):
@@ -238,10 +401,10 @@ class Connector:
                     "credentials must be of type google.auth.credentials.Credentials,"
                     f" got {type(credentials)}"
                 )
-            self._credentials = with_scopes_if_required(credentials, scopes=scopes)
+            raw_credentials = credentials
         # otherwise use application default credentials
         else:
-            self._credentials, _ = google.auth.default(scopes=scopes)
+            raw_credentials, _ = google.auth.default()
         # set default params for connections
         self._timeout = timeout
         self._enable_iam_auth = enable_iam_auth
@@ -249,10 +412,6 @@ class Connector:
         self._resolver_cls = resolver
         self._resolver: DefaultResolver | DnsResolver | None = None
         self._failover_period = failover_period
-        # if ip_type is str, convert to IPTypes enum
-        if isinstance(ip_type, str):
-            ip_type = IPTypes._from_str(ip_type)
-        self._ip_type = ip_type
         # check for quota project arg and then env var
         if quota_project:
             self._quota_project = quota_project
@@ -273,16 +432,25 @@ class Connector:
         else:
             self._sqladmin_api_endpoint = sqladmin_api_endpoint
 
-        # validate that the universe domain of the credentials matches the
-        # universe domain of the service endpoint
-        if self._credentials.universe_domain != self.universe_domain:
+        # Validate universe_domain and endpoints (including impersonated ADC
+        # normalization and external_account endpoint checks) before scoping
+        # credentials or starting background tasks.
+        raw_credentials = _validate_and_normalize_credentials(
+            raw_credentials, self.universe_domain
+        )
+        cred_universe = raw_credentials.universe_domain
+        if (
+            cred_universe.lower() if isinstance(cred_universe, str) else cred_universe
+        ) != self.universe_domain.lower():
             raise ValueError(
                 f"The configured universe domain ({self.universe_domain}) does "
                 "not match the universe domain found in the credentials "
-                f"({self._credentials.universe_domain}). If you haven't "
+                f"({raw_credentials.universe_domain}). If you haven't "
                 "configured the universe domain explicitly, `googleapis.com` "
                 "is the default."
             )
+        self._credentials = with_scopes_if_required(raw_credentials, scopes=scopes)
+
         if sql_data_endpoint:
             self._sql_data_endpoint = sql_data_endpoint
         else:
@@ -298,7 +466,37 @@ class Connector:
         self._sqldata_clients: set[Any] = set()
         self._sqldata_client: SqlDataClient | None = None
 
+        # initialize dict to store caches, key is a tuple consisting of instance
+        # connection name string and enable_iam_auth boolean flag
+        self._cache: dict[tuple[str, bool], MonitoredCache] = {}
+        self._client: CloudSQLClient | None = None
+        self._closed: bool = False
 
+        # if event loop is given, use for background tasks
+        if loop:
+            self._loop: asyncio.AbstractEventLoop = loop
+            self._thread: Thread | None = None
+            # if lazy refresh is specified we should lazy init keys
+            if self._refresh_strategy == RefreshStrategy.LAZY:
+                self._keys: asyncio.Future | None = None
+            else:
+                self._keys = loop.create_task(generate_keys())
+        # if no event loop is given, spin up new loop in background thread
+        else:
+            self._loop = asyncio.new_event_loop()
+            loop_ready = Event()
+            self._loop.call_soon(loop_ready.set)
+            self._thread = Thread(target=self._loop.run_forever, daemon=True)
+            self._thread.start()
+            loop_ready.wait()
+            # if lazy refresh is specified we should lazy init keys
+            if self._refresh_strategy == RefreshStrategy.LAZY:
+                self._keys = None
+            else:
+                self._keys = asyncio.wrap_future(
+                    asyncio.run_coroutine_threadsafe(generate_keys(), self._loop),
+                    loop=self._loop,
+                )
 
     @property
     def universe_domain(self) -> str:
