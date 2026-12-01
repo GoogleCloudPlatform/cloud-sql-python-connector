@@ -206,6 +206,7 @@ def test_connect_wrapper_failure(mock_psycopg_connect: MagicMock) -> None:
         mock_mkdtemp.return_value = "/tmp/mock_temp_dir_failure"
 
         with (
+            patch("google.cloud.sql.connector.psycopg.os.chmod") as mock_chmod,
             patch("google.cloud.sql.connector.psycopg.os.rmdir") as mock_rmdir,
             patch("google.cloud.sql.connector.psycopg.os.remove") as mock_remove,
             patch(
@@ -225,7 +226,8 @@ def test_connect_wrapper_failure(mock_psycopg_connect: MagicMock) -> None:
                     password="test_password",
                 )
 
-            # Verify rmdir and remove were called for cleanup
+            # Verify directory permissions and cleanup calls
+            mock_chmod.assert_any_call("/tmp/mock_temp_dir_failure", 0o700)
             mock_rmdir.assert_called_once_with("/tmp/mock_temp_dir_failure")
             mock_remove.assert_called_once()
 
@@ -398,28 +400,39 @@ def test_connect_import_error() -> None:
 def test_connect_wrapper_windows(
     mock_psycopg_connect: MagicMock, mock_platform: MagicMock
 ) -> None:
-    """Test that connect wrapper on Windows uses TCP loopback on 127.0.0.1 with ephemeral port."""
+    """Test that connect wrapper on Windows falls back to TCP loopback on 127.0.0.1
+    when AF_UNIX is unavailable.
+    """
     mock_remote_sock = MagicMock(spec=ssl.SSLSocket)
+    real_socket = socket.socket
+
+    def no_af_unix_socket(family, type, proto=0, fileno=None):
+        if hasattr(socket, "AF_UNIX") and family == socket.AF_UNIX:
+            raise OSError("AF_UNIX not supported")
+        if fileno is not None:
+            return real_socket(family, type, proto, fileno)
+        return real_socket(family, type, proto)
 
     def mock_connect_impl(*args: Any, **kwargs: Any) -> MagicMock:
         host = kwargs.get("host")
         port = kwargs.get("port")
-        client = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        client = real_socket(socket.AF_INET, socket.SOCK_STREAM)
         client.connect((host, port))
         client.close()
         return MagicMock()
 
     mock_psycopg_connect.side_effect = mock_connect_impl
 
-    conn = connect(
-        "127.0.0.1",
-        mock_remote_sock,
-        user="test_user",
-        db="test_db",
-        password="test_password",
-        sslmode="require",
-        timeout=30.5,
-    )
+    with patch("socket.socket", side_effect=no_af_unix_socket):
+        conn = connect(
+            "127.0.0.1",
+            mock_remote_sock,
+            user="test_user",
+            db="test_db",
+            password="test_password",
+            sslmode="require",
+            timeout=30.5,
+        )
 
     assert conn is not None
     assert mock_psycopg_connect.called
@@ -430,6 +443,7 @@ def test_connect_wrapper_windows(
     assert kwargs["password"] == "test_password"
     assert kwargs["sslmode"] == "disable"
     assert kwargs["connect_timeout"] == 30
+    assert kwargs["host"] == "127.0.0.1"
 
 
 @patch("google.cloud.sql.connector.psycopg.platform.system", return_value="Windows")
@@ -447,9 +461,13 @@ def test_connect_wrapper_windows_failure(
     real_socket = socket.socket
 
     def socket_side_effect(family, type, proto=0, fileno=None):
+        if hasattr(socket, "AF_UNIX") and family == socket.AF_UNIX:
+            raise OSError("AF_UNIX not supported")
         if family == socket.AF_INET:
             return mock_local_sock
-        return real_socket(family, type, proto, fileno)
+        if fileno is not None:
+            return real_socket(family, type, proto, fileno)
+        return real_socket(family, type, proto)
 
     with (
         patch("socket.socket", side_effect=socket_side_effect),
