@@ -393,19 +393,22 @@ def test_connect_import_error() -> None:
         connect("127.0.0.1", mock_remote_sock)
 
 
+@pytest.mark.skipif(
+    not hasattr(socket, "AF_UNIX"), reason="AF_UNIX not supported on this platform"
+)
 @patch("google.cloud.sql.connector.psycopg.platform.system", return_value="Windows")
 @patch("psycopg.connect")
 def test_connect_wrapper_windows(
     mock_psycopg_connect: MagicMock, mock_platform: MagicMock
 ) -> None:
-    """Test that connect wrapper on Windows uses TCP loopback on 127.0.0.1 with ephemeral port."""
+    """Test that connect wrapper on Windows prefers AF_UNIX when supported."""
     mock_remote_sock = MagicMock(spec=ssl.SSLSocket)
 
     def mock_connect_impl(*args: Any, **kwargs: Any) -> MagicMock:
         host = kwargs.get("host")
-        port = kwargs.get("port")
-        client = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        client.connect((host, port))
+        socket_path = os.path.join(host, ".s.PGSQL.5432")
+        client = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        client.connect(socket_path)
         client.close()
         return MagicMock()
 
@@ -430,6 +433,9 @@ def test_connect_wrapper_windows(
     assert kwargs["password"] == "test_password"
     assert kwargs["sslmode"] == "disable"
     assert kwargs["connect_timeout"] == 30
+    assert kwargs["host"] != "127.0.0.1"
+    assert kwargs["port"] == 5432
+    assert not os.path.exists(kwargs["host"])
 
 
 @patch("google.cloud.sql.connector.psycopg.platform.system", return_value="Windows")
@@ -437,7 +443,7 @@ def test_connect_wrapper_windows(
 def test_connect_wrapper_windows_failure(
     mock_psycopg_connect: MagicMock, mock_platform: MagicMock
 ) -> None:
-    """Test that connect wrapper on Windows cleans up correctly on connection failure."""
+    """Test that connect wrapper on Windows TCP fallback cleans up on failure."""
     mock_remote_sock = MagicMock(spec=ssl.SSLSocket)
     mock_psycopg_connect.side_effect = Exception("windows connection failed simulated")
 
@@ -447,6 +453,8 @@ def test_connect_wrapper_windows_failure(
     real_socket = socket.socket
 
     def socket_side_effect(family, type, proto=0, fileno=None):
+        if hasattr(socket, "AF_UNIX") and family == socket.AF_UNIX:
+            raise OSError("AF_UNIX not supported")
         if family == socket.AF_INET:
             return mock_local_sock
         return real_socket(family, type, proto, fileno)
@@ -862,6 +870,8 @@ def test_proxy_tls13_post_handshake_want_read() -> None:
     proxy_thread.join(timeout=2.0)
     assert not proxy_thread.is_alive()
     remote_server.close()
+
+
 def test_proxy_sqldata_bidirectional() -> None:
     """Test that _proxy_sqldata forwards traffic and connect dispatches SqlDataSocket."""
     local_client, local_server = socket.socketpair()
