@@ -513,9 +513,16 @@ class SqlDataClient:
                         raw_sock = socket.create_connection(
                             (target_ip, SERVER_PROXY_PORT), timeout=connect_timeout
                         )
-                        ssl_sock = ssl_context.wrap_socket(
-                            raw_sock, server_hostname=target_ip
-                        )
+                        try:
+                            ssl_sock = ssl_context.wrap_socket(
+                                raw_sock,
+                                server_hostname=conn_info.tls_server_hostname(
+                                    target_ip
+                                ),
+                            )
+                        except Exception:
+                            raw_sock.close()
+                            raise
                         ssl_sock.settimeout(None)
                         return ssl_sock
                     except Exception as e:  # noqa: BLE001

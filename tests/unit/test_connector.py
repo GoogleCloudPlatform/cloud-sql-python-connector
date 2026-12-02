@@ -18,6 +18,7 @@ from __future__ import annotations
 import asyncio
 import os
 import socket
+import ssl
 from threading import Thread
 from unittest.mock import AsyncMock
 from unittest.mock import MagicMock
@@ -1015,7 +1016,9 @@ async def test_Connector_wires_dial_func_dns_resolver_lazy_cache(
         connector._client = fake_client
         fake_client.instance.db_version = "POSTGRES_15"
         original_ips = fake_client.instance.ip_addrs
+        original_dns_names = fake_client.instance.dns_names
         fake_client.instance.ip_addrs = {"PSC": "psc.dns.internal"}
+        fake_client.instance.dns_names = ["db.example.com"]
         mock_resolver = MagicMock(spec=DnsResolver)
         mock_resolver.resolve = AsyncMock(
             return_value=ConnectionName(
@@ -1082,6 +1085,7 @@ async def test_Connector_wires_dial_func_dns_resolver_lazy_cache(
             )
         finally:
             fake_client.instance.ip_addrs = original_ips
+            fake_client.instance.dns_names = original_dns_names
 
 
 @pytest.mark.asyncio
@@ -1809,6 +1813,7 @@ async def test_Connector_connect_async_sqldata_domain_name_and_error_cleanup(
             ip_type=IPTypes.SQL_DATA,
             resolver=DnsResolver,
         ) as connector:
+            fake_client.instance.dns_names = ["db.example.com"]
             connector._client = fake_client
 
             with patch(
@@ -1891,6 +1896,108 @@ async def test_Connector_connect_async_sqldata_fallback_and_callbacks(
                     db="my-db",
                 )
             assert len(connector._sqldata_clients) == 1
+
+
+@pytest.mark.asyncio
+async def test_Connector_connect_async_sqldata_domain_verification(
+    fake_credentials: Credentials,
+    fake_client: CloudSQLClient,
+) -> None:
+    """Test SQL_DATA verifies DNS-resolved domain names against authoritative metadata."""
+    from google.cloud.sql.connector.resolver import DnsResolver
+
+    # 1. Authorized domain succeeds and caches metadata across calls.
+    mock_sqldata_client = MagicMock()
+    mock_sock = MagicMock()
+    mock_sqldata_client.connect = AsyncMock(return_value=mock_sock)
+    mock_sqldata_client.close = AsyncMock()
+    mock_sqldata_client._on_close_callbacks = []
+
+    authorized_domain = "write.cluster.global.sql-psc.goog"
+    fake_client.instance.dns_names = [authorized_domain + "."]
+
+    with patch(
+        "google.cloud.sql.connector.resolver.DnsResolver.resolve",
+        return_value=ConnectionName(
+            "test-project", "test-region", "test-instance", authorized_domain
+        ),
+    ), patch(
+        "google.cloud.sql.connector.connector.SqlDataClient",
+        return_value=mock_sqldata_client,
+    ), patch.object(
+        fake_client,
+        "get_authoritative_dns_names",
+        wraps=fake_client.get_authoritative_dns_names,
+    ) as spy_get_dns:
+        async with Connector(
+            credentials=fake_credentials,
+            loop=asyncio.get_running_loop(),
+            ip_type=IPTypes.SQL_DATA,
+            resolver=DnsResolver,
+        ) as connector:
+            connector._client = fake_client
+            with patch("google.cloud.sql.connector.pg8000.connect", return_value=True):
+                await connector.connect_async(
+                    authorized_domain,
+                    "pg8000",
+                    user="my-user",
+                    password="my-pass",
+                    db="my-db",
+                )
+                await connector.connect_async(
+                    authorized_domain,
+                    "pg8000",
+                    user="my-user",
+                    password="my-pass",
+                    db="my-db",
+                )
+    assert spy_get_dns.await_count == 1
+    assert mock_sqldata_client.connect.await_count == 2
+
+
+@pytest.mark.asyncio
+async def test_Connector_connect_async_sqldata_domain_verification_unauthorized(
+    fake_credentials: Credentials,
+    fake_client: CloudSQLClient,
+) -> None:
+    """Test SQL_DATA rejects unauthorized DNS-resolved domain before opening stream."""
+    from google.cloud.sql.connector.resolver import DnsResolver
+
+    mock_sqldata_client_unauth = MagicMock()
+    mock_sqldata_client_unauth.connect = AsyncMock(return_value=MagicMock())
+    mock_sqldata_client_unauth.close = AsyncMock()
+    mock_sqldata_client_unauth._on_close_callbacks = []
+
+    poisoned_domain = "write.victim.global.sql-psc.goog"
+    fake_client.instance.dns_names = ["rogue.12345.test-region.sql-psc.goog."]
+
+    with patch(
+        "google.cloud.sql.connector.resolver.DnsResolver.resolve",
+        return_value=ConnectionName(
+            "test-project", "test-region", "test-instance", poisoned_domain
+        ),
+    ), patch(
+        "google.cloud.sql.connector.connector.SqlDataClient",
+        return_value=mock_sqldata_client_unauth,
+    ):
+        async with Connector(
+            credentials=fake_credentials,
+            loop=asyncio.get_running_loop(),
+            ip_type=IPTypes.SQL_DATA,
+            resolver=DnsResolver,
+        ) as connector:
+            connector._client = fake_client
+            with pytest.raises(
+                ssl.SSLCertVerificationError, match="not listed in the instance metadata"
+            ):
+                await connector.connect_async(
+                    poisoned_domain,
+                    "pg8000",
+                    user="my-user",
+                    password="my-pass",
+                    db="my-db",
+                )
+            mock_sqldata_client_unauth.connect.assert_not_awaited()
 
 
 

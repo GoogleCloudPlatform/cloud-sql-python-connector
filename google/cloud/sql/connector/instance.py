@@ -379,11 +379,7 @@ async def _probe_instance_connection(
                             host=target,
                             port=SERVER_PROXY_PORT,
                             ssl=ssl_context,
-                            server_hostname=(
-                                conn_name.domain_name
-                                if conn_name.domain_name
-                                else None
-                            ),
+                            server_hostname=conn_info.tls_server_hostname(),
                         ),
                         timeout=remaining,
                     )

@@ -18,6 +18,7 @@ import asyncio
 import datetime
 import logging
 from typing import Any, TYPE_CHECKING
+from urllib.parse import quote
 
 import aiohttp
 from cryptography.hazmat.backends import default_backend
@@ -30,6 +31,7 @@ from google.cloud.sql.connector.connection_name import ConnectionName
 from google.cloud.sql.connector.exceptions import AutoIAMAuthNotSupported
 from google.cloud.sql.connector.refresh_utils import _downscope_credentials
 from google.cloud.sql.connector.refresh_utils import retry_50x
+from google.cloud.sql.connector.tls_verify import is_google_managed_cloud_sql_domain
 from google.cloud.sql.connector.version import __version__ as version
 
 if TYPE_CHECKING:
@@ -47,6 +49,62 @@ def _format_user_agent(driver: str | None, custom: str | None) -> str:
     if custom and isinstance(custom, str):
         agent = f"{agent} {custom}"
     return agent
+
+
+def _quote_path_segment(value: str, name: str) -> str:
+    """Percent-encode a URL path segment and reject empty or dot-traversal segments."""
+    if not value or value in (".", ".."):
+        raise ValueError(f"Invalid {name!r} URL path segment: {value!r}")
+    return quote(value, safe="")
+
+
+def _collect_authoritative_dns_names(ret_dict: dict[str, Any]) -> tuple[str, ...]:
+    """Collect deduplicated authoritative DNS names from ConnectSettings metadata."""
+    seen: set[str] = set()
+    collected: list[str] = []
+
+    def add_name(raw_name: Any) -> None:
+        if not isinstance(raw_name, str) or not raw_name:
+            return
+        normalized = raw_name.removesuffix(".")
+        if not normalized:
+            return
+        key = normalized.lower()
+        if key not in seen:
+            seen.add(key)
+            collected.append(normalized)
+
+    for entry in ret_dict.get("dnsNames", []) or []:
+        if isinstance(entry, dict):
+            add_name(entry.get("name"))
+    add_name(ret_dict.get("dnsName"))
+    for san in ret_dict.get("customSubjectAlternativeNames", []) or []:
+        # Ignore Google-managed Cloud SQL domains in customer-configured custom
+        # SANs so a rogue CUSTOMER_MANAGED_CAS_CA instance cannot claim another
+        # instance's write endpoint or Google-managed DNS name.
+        if isinstance(san, str) and is_google_managed_cloud_sql_domain(san):
+            continue
+        add_name(san)
+
+    return tuple(collected)
+
+
+def _select_primary_dns_name(
+    ret_dict: dict[str, Any], ip_addresses: dict[str, Any]
+) -> str:
+    """Select the primary instance DNS name for TLS SAN verification."""
+    psc_ips = ip_addresses.get("PSC")
+    if psc_ips:
+        return str(psc_ips[0]).removesuffix(".")
+    for entry in ret_dict.get("dnsNames", []) or []:
+        if isinstance(entry, dict) and isinstance(entry.get("name"), str):
+            candidate = entry["name"].removesuffix(".")
+            if candidate:
+                return candidate
+    legacy = ret_dict.get("dnsName")
+    if isinstance(legacy, str):
+        return legacy.removesuffix(".")
+    return ""
 
 
 class CloudSQLClient:
@@ -121,7 +179,9 @@ class CloudSQLClient:
             "Authorization": f"Bearer {self._credentials.token}",
         }
 
-        url = f"{self._sqladmin_api_endpoint}/sql/{API_VERSION}/projects/{project}/instances/{instance}/connectSettings"
+        quoted_project = _quote_path_segment(project, "project")
+        quoted_instance = _quote_path_segment(instance, "instance")
+        url = f"{self._sqladmin_api_endpoint}/sql/{API_VERSION}/projects/{quoted_project}/instances/{quoted_instance}/connectSettings"
 
         resp = await self._client.get(url, headers=headers)
         if resp.status >= 500:
@@ -179,9 +239,16 @@ class CloudSQLClient:
         if "serverCaCert" in ret_dict and "cert" in ret_dict["serverCaCert"]:
             server_ca_cert = ret_dict["serverCaCert"]["cert"]
 
+        server_ca_mode = ret_dict.get("serverCaMode") or ""
+        dns_names = _collect_authoritative_dns_names(ret_dict)
+        dns_name = _select_primary_dns_name(ret_dict, ip_addresses)
+
         return {
             "ip_addresses": ip_addresses,
             "server_ca_cert": server_ca_cert,
+            "server_ca_mode": server_ca_mode,
+            "dns_name": dns_name,
+            "dns_names": dns_names,
             "database_version": ret_dict["databaseVersion"],
         }
 
@@ -208,7 +275,9 @@ class CloudSQLClient:
             "Authorization": f"Bearer {self._credentials.token}",
         }
 
-        url = f"{self._sqladmin_api_endpoint}/sql/{API_VERSION}/locations/{location}/dns/{dns_name}:resolveConnectSettings"
+        quoted_location = _quote_path_segment(location, "location")
+        quoted_dns_name = _quote_path_segment(dns_name, "dns_name")
+        url = f"{self._sqladmin_api_endpoint}/sql/{API_VERSION}/locations/{quoted_location}/dns/{quoted_dns_name}:resolveConnectSettings"
 
         resp = await self._client.get(url, headers=headers)
         if resp.status >= 500:
@@ -251,7 +320,9 @@ class CloudSQLClient:
             "Authorization": f"Bearer {self._credentials.token}",
         }
 
-        url = f"{self._sqladmin_api_endpoint}/sql/{API_VERSION}/projects/{project}/instances/{instance}:generateEphemeralCert"
+        quoted_project = _quote_path_segment(project, "project")
+        quoted_instance = _quote_path_segment(instance, "instance")
+        url = f"{self._sqladmin_api_endpoint}/sql/{API_VERSION}/projects/{quoted_project}/instances/{quoted_instance}:generateEphemeralCert"
 
         data = {"public_key": pub_key}
 
@@ -303,6 +374,23 @@ class CloudSQLClient:
 
             expiration = min(expiration, token_expiration)
         return ephemeral_cert, expiration
+
+    async def get_authoritative_dns_names(
+        self,
+        conn_name: ConnectionName,
+    ) -> tuple[tuple[str, ...], str]:
+        """Fetch authoritative DNS names for conn_name from ConnectSettings metadata
+        without generating an ephemeral certificate.
+        """
+        if self._credentials.token_state != TokenState.FRESH:
+            self._credentials.refresh(requests.Request())
+
+        metadata = await self._get_metadata(
+            conn_name.project,
+            conn_name.region,
+            conn_name.instance_name,
+        )
+        return metadata.get("dns_names", ()), metadata.get("dns_name", "")
 
     async def get_connection_info(
         self,
@@ -375,6 +463,9 @@ class CloudSQLClient:
             metadata["ip_addresses"],
             metadata["database_version"],
             expiration,
+            server_ca_mode=metadata.get("server_ca_mode", ""),
+            dns_name=metadata.get("dns_name", ""),
+            dns_names=metadata.get("dns_names", ()),
         )
 
     async def close(self) -> None:

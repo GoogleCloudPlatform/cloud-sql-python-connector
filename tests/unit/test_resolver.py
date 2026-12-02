@@ -354,3 +354,32 @@ async def test_DnsResolver_max_depth_reached() -> None:
         with pytest.raises(DnsResolutionError) as exc_info:
             await resolver.resolve(dns_name)
         assert "max resolution depth reached" in str(exc_info.value)
+
+
+async def test_DnsResolver_with_cname_resolving_to_txt_preserves_original_domain() -> None:
+    """Test DnsResolver preserves originally configured domain across CNAME -> TXT."""
+    original_domain = "write.victim.global.sql-psc.goog"
+    cname_target = "attacker.evil.example"
+
+    resolver = DnsResolver()
+
+    async def mock_resolve_txt(name: str) -> list[str]:
+        if name == cname_target:
+            return ["attacker-project:us-central1:rogue-instance"]
+        raise DnsResolutionError("No TXT")
+
+    async def mock_resolve_cname(name: str) -> str:
+        if name == original_domain:
+            return cname_target
+        raise DnsResolutionError("No CNAME")
+
+    with patch.object(
+        resolver, "resolve_txt", AsyncMock(side_effect=mock_resolve_txt)
+    ), patch.object(
+        resolver, "resolve_cname", AsyncMock(side_effect=mock_resolve_cname)
+    ):
+        result = await resolver.resolve(original_domain)
+
+    assert result == ConnectionName(
+        "attacker-project", "us-central1", "rogue-instance", original_domain
+    )

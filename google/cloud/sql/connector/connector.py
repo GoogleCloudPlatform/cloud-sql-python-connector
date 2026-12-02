@@ -55,6 +55,7 @@ from google.cloud.sql.connector.postgres_connection import PostgresConnection
 from google.cloud.sql.connector.resolver import DefaultResolver
 from google.cloud.sql.connector.resolver import DnsResolver
 from google.cloud.sql.connector.sqldata_client import SqlDataClient
+from google.cloud.sql.connector.tls_verify import is_authorized_domain_name
 from google.cloud.sql.connector.utils import format_database_user
 from google.cloud.sql.connector.utils import generate_keys
 
@@ -65,6 +66,7 @@ SERVER_PROXY_PORT = 3307
 _DEFAULT_SCHEME = "https://"
 _DEFAULT_UNIVERSE_DOMAIN = "googleapis.com"
 _SQLADMIN_HOST_TEMPLATE = "sqladmin.{universe_domain}"
+_SQL_DATA_DOMAIN_CACHE_TTL_SECONDS = 300.0
 
 
 class SqlDataConnState:
@@ -295,6 +297,9 @@ class Connector:
         )
         self._sql_data_fallback_cache: set[str] = set()
         self._sql_data_conn_state: dict[str, SqlDataConnState] = {}
+        self._sql_data_dns_names_cache: dict[
+            str, tuple[tuple[str, ...], str, float]
+        ] = {}
         self._sqldata_clients: set[Any] = set()
         self._sqldata_client: SqlDataClient | None = None
 
@@ -512,6 +517,9 @@ class Connector:
                         "cooldown active", str(conn_name), state.last_err
                     )
 
+                if conn_name.domain_name:
+                    await self._verify_sql_data_domain(conn_name)
+
                 logger.debug(f"['{conn_name}']: Connecting via SQL Data Service tunnel")
                 if enable_iam_auth:
                     engine = DriverMapping[driver.upper()].value
@@ -652,7 +660,9 @@ class Connector:
                         try:
                             sync_sock = ctx.wrap_socket(
                                 raw_sock,
-                                server_hostname=target_ip,
+                                server_hostname=conn_info.tls_server_hostname(
+                                    target_ip
+                                ),
                             )
                         except Exception:
                             raw_sock.close()
@@ -763,11 +773,7 @@ class Connector:
             )
 
         ssl_context = await conn_info.create_ssl_context(enable_iam_auth)
-        server_hostname = (
-            conn_info.conn_name.domain_name
-            if conn_info.conn_name.domain_name
-            else None
-        )
+        server_hostname = conn_info.tls_server_hostname()
 
         last_err: Exception | None = None
         for target in targets:
@@ -835,11 +841,41 @@ class Connector:
             # wait for thread to finish closing (i.e. loop to stop)
             self._thread.join()
 
+    async def _verify_sql_data_domain(self, conn_name: ConnectionName) -> None:
+        """Verify that a DNS-resolved domain name is authorized in the target
+        instance's ConnectSettings metadata before opening a SQL_DATA tunnel.
+        """
+        if not conn_name.domain_name:
+            return
+        assert self._client is not None
+        key = conn_name.get_connection_string()
+        now = time.monotonic()
+        cached = self._sql_data_dns_names_cache.get(key)
+        if cached is not None:
+            cached_dns_names, cached_dns_name, expiry = cached
+            if now < expiry and is_authorized_domain_name(
+                conn_name.domain_name, cached_dns_names, cached_dns_name
+            ):
+                return
+
+        dns_names, dns_name = await self._client.get_authoritative_dns_names(conn_name)
+        if not is_authorized_domain_name(conn_name.domain_name, dns_names, dns_name):
+            raise ssl.SSLCertVerificationError(
+                f"Configured domain name {conn_name.domain_name!r} is not listed "
+                f"in the instance metadata for {key}"
+            )
+        self._sql_data_dns_names_cache[key] = (
+            dns_names,
+            dns_name,
+            time.monotonic() + _SQL_DATA_DOMAIN_CACHE_TTL_SECONDS,
+        )
+
     async def close_async(self) -> None:
         """Helper function to cancel the cache's tasks
         and close aiohttp.ClientSession."""
         self._closed = True
         self._sqldata_client = None
+        self._sql_data_dns_names_cache.clear()
         if self._client:
             await self._client.close()
         await asyncio.gather(

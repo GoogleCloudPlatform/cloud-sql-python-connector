@@ -1,0 +1,299 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+from __future__ import annotations
+
+import re
+import ssl
+from typing import Any
+
+from cryptography import x509
+from cryptography.x509.oid import NameOID
+
+from google.cloud.sql.connector.connection_name import ConnectionName
+
+_GOOGLE_MANAGED_INTERNAL_CA = "GOOGLE_MANAGED_INTERNAL_CA"
+_CA_MODE_UNSPECIFIED = "CA_MODE_UNSPECIFIED"
+# TODO: Remove this temporary pattern once ConnectSettings.dnsNames
+# includes SQL Server Enterprise Plus globalPrimaryDnsName in production.
+_SQL_SERVER_GLOBAL_PRIMARY_DNS_RE = re.compile(
+    r"^primary\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.global\.sql-psa(?:-autopush)?\.goog$"
+)
+# Matches Google-managed Cloud SQL DNS suffixes across prod and staging
+# environments (e.g., *.sql.goog, *.sql-psc.goog, *.global.sql-psc.goog,
+# *.sql-psa.goog, *.global.sql-psa.goog, *.sql-psa-autopush.goog).
+_GOOGLE_MANAGED_CLOUD_SQL_DNS_RE = re.compile(
+    r"^[^.\s]+(?:\.[^.\s]+)*\.sql(?:-[a-z0-9-]+)?\.goog$"
+)
+
+
+def normalize_dns_name(name: str) -> str:
+    """Normalize a DNS name by stripping at most one trailing dot and lowercasing.
+
+    Returns an empty string for empty or root-only (".") inputs.
+    """
+    return name.removesuffix(".").lower()
+
+
+def is_google_managed_cloud_sql_domain(name: str) -> bool:
+    """Return True if name is under a Google-managed Cloud SQL DNS suffix."""
+    normalized = normalize_dns_name(name)
+    if not normalized:
+        return False
+    return _GOOGLE_MANAGED_CLOUD_SQL_DNS_RE.fullmatch(normalized) is not None
+
+
+def is_cas_managed_certificate(server_ca_mode: str) -> bool:
+    """Return True if the server CA mode uses a shared CAS CA pool.
+
+    Only GOOGLE_MANAGED_INTERNAL_CA, CA_MODE_UNSPECIFIED, and empty values
+    are treated as legacy per-instance CAs; all other modes fail closed.
+    """
+    return bool(server_ca_mode) and server_ca_mode not in (
+        _GOOGLE_MANAGED_INTERNAL_CA,
+        _CA_MODE_UNSPECIFIED,
+    )
+
+
+def is_authorized_domain_name(
+    domain_name: str,
+    dns_names: tuple[str, ...],
+    dns_name: str = "",
+) -> bool:
+    """Return True if domain_name matches an authoritative DNS name in metadata."""
+    normalized_domain = normalize_dns_name(domain_name)
+    if not normalized_domain:
+        return False
+
+    allowed: tuple[str, ...]
+    if dns_names:
+        allowed = dns_names
+    elif dns_name:
+        allowed = (dns_name,)
+    else:
+        allowed = ()
+
+    for candidate in allowed:
+        if not candidate:
+            continue
+        normalized_candidate = normalize_dns_name(candidate)
+        if normalized_candidate and normalized_candidate == normalized_domain:
+            return True
+    return False
+
+
+def is_temporary_sql_server_global_primary_exception(
+    domain_name: str, database_version: str
+) -> bool:
+    """Temporary exception for SQL Server Enterprise Plus PSA globalPrimaryDnsName.
+
+    TODO: Remove this temporary exception once ConnectSettings.dnsNames
+    includes globalPrimaryDnsName for SQL Server Enterprise Plus instances in prod.
+    """
+    if not database_version or not database_version.upper().startswith("SQLSERVER"):
+        return False
+    normalized_domain = normalize_dns_name(domain_name)
+    if not normalized_domain:
+        return False
+    return _SQL_SERVER_GLOBAL_PRIMARY_DNS_RE.fullmatch(normalized_domain) is not None
+
+
+def _extract_san_dns_names(cert: x509.Certificate) -> list[str]:
+    """Return raw dNSName SAN entries from an X.509 certificate."""
+    try:
+        san_ext = cert.extensions.get_extension_for_class(
+            x509.SubjectAlternativeName
+        )
+    except x509.ExtensionNotFound:
+        return []
+    return list(san_ext.value.get_values_for_type(x509.DNSName))
+
+
+def _check_san(cert: x509.Certificate, expected_dns: str) -> bool:
+    """Return True if any dNSName SAN matches expected_dns (normalizing single trailing dot)."""
+    normalized_expected = normalize_dns_name(expected_dns)
+    if not normalized_expected:
+        return False
+    for san in _extract_san_dns_names(cert):
+        normalized_san = normalize_dns_name(san)
+        if normalized_san and normalized_san == normalized_expected:
+            return True
+    return False
+
+
+def _check_cn(cert: x509.Certificate, conn_name: ConnectionName) -> str | None:
+    """Verify Subject.CN matches '<project>:<instance>'. Returns None on match or an error string."""
+    expected_cn = f"{conn_name.project}:{conn_name.instance_name}"
+    attrs = cert.subject.get_attributes_for_oid(NameOID.COMMON_NAME)
+    cns = [attr.value for attr in attrs if isinstance(attr.value, str)]
+    if not cns:
+        return f"Server certificate missing Subject.CN, expected {expected_cn!r}"
+    if len(cns) == 1 and cns[0] == expected_cn:
+        return None
+    if len(cns) == 1:
+        return f"Server certificate had CN {cns[0]!r}, expected {expected_cn!r}"
+    return f"Server certificate had multiple CNs {cns!r}, expected {expected_cn!r}"
+
+
+def verify_peer_certificate(
+    der_cert: bytes | None,
+    conn_name: ConnectionName,
+    server_ca_mode: str = "",
+    dns_name: str = "",
+    dns_names: tuple[str, ...] = (),
+    database_version: str = "",
+) -> None:
+    """Verify the peer server certificate identity after OpenSSL CA chain validation.
+
+    This handles Cloud SQL server certificate deviations from OpenSSL's built-in
+    check_hostname verification:
+      - Trailing dots in server certificate dNSName SAN entries (e.g. '*.sql.goog.').
+      - Legacy GOOGLE_MANAGED_INTERNAL_CA certificates using Subject.CN = 'project:instance'.
+      - IP-based connections (including asyncpg direct_tls) where server_hostname is an IP.
+
+    When conn_name.domain_name is configured, it must appear in the resolved target
+    instance's authoritative ConnectSettings metadata (dnsNames, legacy dnsName, or
+    customSubjectAlternativeNames). On CAS-managed instances, or whenever the configured
+    domain is a Google-managed Cloud SQL domain (*.sql*.goog), unauthorized domain names
+    fail closed immediately; on legacy per-instance internal CA instances with customer
+    custom domains, SAN checking is skipped and verification falls back strictly to
+    Subject.CN.
+
+    Raises:
+        ssl.SSLCertVerificationError: If the peer certificate identity is invalid.
+    """
+    if not der_cert:
+        raise ssl.SSLCertVerificationError("Server certificate is missing")
+
+    try:
+        cert = x509.load_der_x509_certificate(der_cert)
+    except Exception as exc:
+        raise ssl.SSLCertVerificationError(
+            f"Failed to parse peer certificate: {exc}"
+        ) from exc
+
+    if conn_name.domain_name:
+        authorized = is_authorized_domain_name(
+            conn_name.domain_name, dns_names, dns_name
+        )
+        temp_sql_server_exception = (
+            not authorized
+            and is_temporary_sql_server_global_primary_exception(
+                conn_name.domain_name, database_version
+            )
+        )
+        if not authorized and not temp_sql_server_exception:
+            if is_cas_managed_certificate(
+                server_ca_mode
+            ) or is_google_managed_cloud_sql_domain(conn_name.domain_name):
+                raise ssl.SSLCertVerificationError(
+                    f"Configured domain name {conn_name.domain_name!r} is not listed "
+                    f"in the instance metadata for {conn_name.get_connection_string()}"
+                )
+            cn_err = _check_cn(cert, conn_name)
+            if cn_err is not None:
+                raise ssl.SSLCertVerificationError(cn_err)
+            return
+
+        if _check_san(cert, conn_name.domain_name):
+            return
+        # The temporary SQL Server globalPrimaryDnsName exception bypasses the
+        # Admin API dnsNames list, so it must require a strict SAN match and
+        # never fall back to Subject.CN (which could be satisfied by a rogue
+        # GOOGLE_MANAGED_INTERNAL_CA SQL Server instance after CNAME poisoning).
+        if not temp_sql_server_exception and _check_cn(cert, conn_name) is None:
+            return
+        raise ssl.SSLCertVerificationError(
+            f"Server certificate does not contain expected name "
+            f"{conn_name.domain_name!r} for {conn_name.get_connection_string()}"
+        )
+
+    expected_dns = dns_name or (dns_names[0] if dns_names else "")
+    if expected_dns:
+        if _check_san(cert, expected_dns):
+            return
+        if _check_cn(cert, conn_name) is None:
+            return
+        raise ssl.SSLCertVerificationError(
+            f"Server certificate does not contain expected name "
+            f"{expected_dns!r} for {conn_name.get_connection_string()}"
+        )
+
+    cn_err = _check_cn(cert, conn_name)
+    if cn_err is not None:
+        raise ssl.SSLCertVerificationError(cn_err)
+
+
+class _VerifyingSSLSocket(ssl.SSLSocket):
+    """SSLSocket subclass running custom Cloud SQL peer certificate verification."""
+
+    def do_handshake(self, *args: Any, **kwargs: Any) -> None:
+        super().do_handshake(*args, **kwargs)
+        if isinstance(self.context, _CloudSQLSSLContext):
+            self.context._verify_peer_cert(self.getpeercert(binary_form=True))
+
+
+class _VerifyingSSLObject(ssl.SSLObject):
+    """SSLObject subclass running custom Cloud SQL peer certificate verification.
+
+    Used by asyncio.sslproto.SSLProtocol, uvloop.sslproto.SSLProtocol, and trio
+    via SSLContext.wrap_bio(), ensuring asyncpg and async probes verify peer
+    certificates during the TLS handshake before any application bytes are sent.
+    """
+
+    def do_handshake(self) -> None:
+        super().do_handshake()
+        if isinstance(self.context, _CloudSQLSSLContext):
+            self.context._verify_peer_cert(self.getpeercert(binary_form=True))
+
+
+class _CloudSQLSSLContext(ssl.SSLContext):
+    """SSLContext subclass enforcing Cloud SQL peer certificate identity checks."""
+
+    sslsocket_class = _VerifyingSSLSocket
+    sslobject_class = _VerifyingSSLObject
+
+    _conn_name: ConnectionName | None = None
+    _server_ca_mode: str = ""
+    _dns_name: str = ""
+    _dns_names: tuple[str, ...] = ()
+    _database_version: str = ""
+
+    def configure_verification(
+        self,
+        conn_name: ConnectionName,
+        server_ca_mode: str = "",
+        dns_name: str = "",
+        dns_names: tuple[str, ...] = (),
+        database_version: str = "",
+    ) -> None:
+        self._conn_name = conn_name
+        self._server_ca_mode = server_ca_mode
+        self._dns_name = dns_name
+        self._dns_names = dns_names
+        self._database_version = database_version
+
+    def _verify_peer_cert(self, der_cert: bytes | None) -> None:
+        if self._conn_name is None:
+            raise ssl.SSLCertVerificationError(
+                "Cloud SQL SSLContext is missing instance verification metadata"
+            )
+        verify_peer_certificate(
+            der_cert=der_cert,
+            conn_name=self._conn_name,
+            server_ca_mode=self._server_ca_mode,
+            dns_name=self._dns_name,
+            dns_names=self._dns_names,
+            database_version=self._database_version,
+        )
