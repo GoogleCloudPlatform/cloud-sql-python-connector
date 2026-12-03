@@ -6,7 +6,7 @@ SQLAlchemy[asyncio]==2.1.9
 sqlalchemy-pytds==1.0.3
 sqlalchemy-stubs==0.4
 PyMySQL==1.2.4
-pg8000==1.31.6
+pg8000==1.31.7
 asyncpg==0.32.0
 python-tds==1.17.1
 aioresponses==0.7.9
