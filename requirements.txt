@@ -1,5 +1,5 @@
 certifi==2026.11.20
-cryptography==50.0.2
+cryptography==51.0.0
 filelock==4.3.1
 google-auth==2.63.2
 google-cloud-sql==0.1.5
