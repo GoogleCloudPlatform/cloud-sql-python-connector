@@ -1,5 +1,16 @@
 # Changelog
 
+## [1.24.2](https://github.com/GoogleCloudPlatform/cloud-sql-python-connector/compare/v1.24.1...v1.24.2) (2026-12-02)
+
+
+### Bug Fixes
+
+* handle trailing dots and case-insensitivity in PSC auto-DNS sorting ([#1473](https://github.com/GoogleCloudPlatform/cloud-sql-python-connector/issues/1473)) ([394f154](https://github.com/GoogleCloudPlatform/cloud-sql-python-connector/commit/394f15443bd5cef84e272496b78e12e3d01c2a42))
+* **psycopg:** harden _PsycopgProxy against local TCP hijack and DoS ([#1522](https://github.com/GoogleCloudPlatform/cloud-sql-python-connector/issues/1522)) ([e203057](https://github.com/GoogleCloudPlatform/cloud-sql-python-connector/commit/e20305763d025b274606b68dadaef5dd860dc236))
+* update dependencies to latest ([#1514](https://github.com/GoogleCloudPlatform/cloud-sql-python-connector/issues/1514)) ([183296c](https://github.com/GoogleCloudPlatform/cloud-sql-python-connector/commit/183296cdec5bbb2789c88cb8f87463b192b3da3e))
+* update dependencies to latest ([#1517](https://github.com/GoogleCloudPlatform/cloud-sql-python-connector/issues/1517)) ([7f40f6d](https://github.com/GoogleCloudPlatform/cloud-sql-python-connector/commit/7f40f6d62d5bb984c8f3be70f856999bc89d9586))
+* update dependencies to latest ([#1526](https://github.com/GoogleCloudPlatform/cloud-sql-python-connector/issues/1526)) ([e754165](https://github.com/GoogleCloudPlatform/cloud-sql-python-connector/commit/e754165aa167c7a320e4a898cf45783e530a76d8))
+
 ## [1.24.1](https://github.com/GoogleCloudPlatform/cloud-sql-python-connector/compare/v1.24.0...v1.24.1) (2026-11-23)
 
 
