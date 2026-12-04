@@ -603,7 +603,9 @@ class Connector:
                 except Exception:
                     # with an error from Cloud SQL Admin API call or IP type, invalidate
                     # the cache and re-raise the error
-                    await self._remove_cached(str(conn_name), enable_iam_auth)
+                    # Another connection may have already removed or replaced it.
+                    if self._cache.get((str(conn_name), enable_iam_auth)) is monitored_cache:
+                        await self._remove_cached(str(conn_name), enable_iam_auth)
                     raise
 
                 targets = await self._resolve_targets(conn_info, preferred_ips)
