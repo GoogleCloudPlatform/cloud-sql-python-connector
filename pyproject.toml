@@ -45,7 +45,7 @@ dependencies = [
     "cryptography>=42.0.0",
     "dnspython>=2.0.0",
     "Requests",
-    "google-auth>=2.28.0",
+    "google-auth>=2.63.3",
     "google-cloud-sql>=0.1.1",
 ]
 
