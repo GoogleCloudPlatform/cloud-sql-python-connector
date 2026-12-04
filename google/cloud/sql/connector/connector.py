@@ -705,8 +705,12 @@ class Connector:
         logger.debug(
             f"['{instance_connection_string}']: Removing connection info from cache"
         )
-        # remove cache from stored caches and close it
-        cache = self._cache.pop((instance_connection_string, enable_iam_auth))
+        # remove cache from stored caches and close it. The entry can already be
+        # gone when multiple connection attempts for the same instance fail at
+        # the same time, in which case the first one has done the cleanup.
+        cache = self._cache.pop((instance_connection_string, enable_iam_auth), None)
+        if cache is None:
+            return
         await cache.close()
 
     async def _resolve_targets(
