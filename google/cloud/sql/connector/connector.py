@@ -24,6 +24,7 @@ import os
 import random
 import socket
 import ssl
+from threading import Lock
 from threading import Thread
 import time
 from types import TracebackType
@@ -56,6 +57,8 @@ from google.cloud.sql.connector.resolver import DefaultResolver
 from google.cloud.sql.connector.resolver import DnsResolver
 from google.cloud.sql.connector.sqldata_client import SqlDataClient
 from google.cloud.sql.connector.tls_verify import is_authorized_domain_name
+from google.cloud.sql.connector.tls_verify import log_cn_fallback_warning
+from google.cloud.sql.connector.tls_verify import normalize_dns_name
 from google.cloud.sql.connector.utils import format_database_user
 from google.cloud.sql.connector.utils import generate_keys
 
@@ -302,6 +305,19 @@ class Connector:
         ] = {}
         self._sqldata_clients: set[Any] = set()
         self._sqldata_client: SqlDataClient | None = None
+        self._warned_cn_fallback_keys: set[tuple[str, str]] = set()
+        self._warned_cn_fallback_lock = Lock()
+
+    def _warn_cn_fallback_once(
+        self, domain_name: str, connection_string: str
+    ) -> None:
+        """Log the CN-fallback warning at most once per (normalized domain, instance)."""
+        key = (normalize_dns_name(domain_name), connection_string)
+        with self._warned_cn_fallback_lock:
+            if key in self._warned_cn_fallback_keys:
+                return
+            self._warned_cn_fallback_keys.add(key)
+        log_cn_fallback_warning(domain_name, connection_string)
 
 
 
@@ -582,6 +598,7 @@ class Connector:
                     on_resource_exhausted=on_resource_exhausted,
                     on_success=on_success,
                     connect_timeout=kwargs.get("timeout", self._timeout),
+                    on_cn_fallback=self._warn_cn_fallback_once,
                 )
 
                 cache = None
@@ -634,7 +651,10 @@ class Connector:
                         if driver in ASYNC_DRIVERS:
                             conn = await connector(
                                 target_ip,
-                                await conn_info.create_ssl_context(enable_iam_auth),
+                                await conn_info.create_ssl_context(
+                                    enable_iam_auth,
+                                    on_cn_fallback=self._warn_cn_fallback_once,
+                                ),
                                 **kwargs,
                             )
                             if (
@@ -654,7 +674,10 @@ class Connector:
                             return conn
 
                         # Create socket with SSLContext for sync drivers
-                        ctx = await conn_info.create_ssl_context(enable_iam_auth)
+                        ctx = await conn_info.create_ssl_context(
+                            enable_iam_auth,
+                            on_cn_fallback=self._warn_cn_fallback_once,
+                        )
                         raw_sock = socket.create_connection((target_ip, SERVER_PROXY_PORT))
                         sync_sock: socket.socket | ssl.SSLSocket | PostgresConnection
                         try:
@@ -772,7 +795,10 @@ class Connector:
                 f"No target IP addresses found for {conn_info.conn_name}"
             )
 
-        ssl_context = await conn_info.create_ssl_context(enable_iam_auth)
+        ssl_context = await conn_info.create_ssl_context(
+            enable_iam_auth,
+            on_cn_fallback=self._warn_cn_fallback_once,
+        )
         server_hostname = conn_info.tls_server_hostname()
 
         last_err: Exception | None = None

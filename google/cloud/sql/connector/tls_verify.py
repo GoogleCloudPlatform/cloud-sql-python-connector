@@ -14,6 +14,8 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
+import logging
 import re
 import ssl
 from typing import Any
@@ -22,6 +24,8 @@ from cryptography import x509
 from cryptography.x509.oid import NameOID
 
 from google.cloud.sql.connector.connection_name import ConnectionName
+
+logger = logging.getLogger(name=__name__)
 
 _GOOGLE_MANAGED_INTERNAL_CA = "GOOGLE_MANAGED_INTERNAL_CA"
 _CA_MODE_UNSPECIFIED = "CA_MODE_UNSPECIFIED"
@@ -44,6 +48,22 @@ def normalize_dns_name(name: str) -> str:
     Returns an empty string for empty or root-only (".") inputs.
     """
     return name.removesuffix(".").lower()
+
+
+def format_cn_fallback_warning(domain_name: str, connection_string: str) -> str:
+    """Return the warning message for a DNS-configured Subject.CN fallback."""
+    return (
+        f'Insecure DNS configuration for "{domain_name}" on Cloud SQL instance '
+        f'"{connection_string}": server certificate could not verify the configured '
+        "hostname and fell back to Subject CN. To secure this connection, configure "
+        "a custom SAN using CUSTOMER_MANAGED_CAS_CA or connect using an instance "
+        "connection name or Google-managed DNS name."
+    )
+
+
+def log_cn_fallback_warning(domain_name: str, connection_string: str) -> None:
+    """Log the default warning for a DNS-configured Subject.CN fallback."""
+    logger.warning(format_cn_fallback_warning(domain_name, connection_string))
 
 
 def is_google_managed_cloud_sql_domain(name: str) -> bool:
@@ -153,6 +173,7 @@ def verify_peer_certificate(
     dns_name: str = "",
     dns_names: tuple[str, ...] = (),
     database_version: str = "",
+    on_cn_fallback: Callable[[str, str], None] | None = None,
 ) -> None:
     """Verify the peer server certificate identity after OpenSSL CA chain validation.
 
@@ -168,7 +189,8 @@ def verify_peer_certificate(
     domain is a Google-managed Cloud SQL domain (*.sql*.goog), unauthorized domain names
     fail closed immediately; on legacy per-instance internal CA instances with customer
     custom domains, SAN checking is skipped and verification falls back strictly to
-    Subject.CN.
+    Subject.CN. Whenever a configured domain falls back to Subject.CN and succeeds,
+    on_cn_fallback (defaulting to log_cn_fallback_warning) is invoked.
 
     Raises:
         ssl.SSLCertVerificationError: If the peer certificate identity is invalid.
@@ -184,6 +206,9 @@ def verify_peer_certificate(
         ) from exc
 
     if conn_name.domain_name:
+        warn_cn_fallback = (
+            on_cn_fallback if on_cn_fallback is not None else log_cn_fallback_warning
+        )
         authorized = is_authorized_domain_name(
             conn_name.domain_name, dns_names, dns_name
         )
@@ -204,6 +229,9 @@ def verify_peer_certificate(
             cn_err = _check_cn(cert, conn_name)
             if cn_err is not None:
                 raise ssl.SSLCertVerificationError(cn_err)
+            warn_cn_fallback(
+                conn_name.domain_name, conn_name.get_connection_string()
+            )
             return
 
         if _check_san(cert, conn_name.domain_name):
@@ -213,6 +241,9 @@ def verify_peer_certificate(
         # never fall back to Subject.CN (which could be satisfied by a rogue
         # GOOGLE_MANAGED_INTERNAL_CA SQL Server instance after CNAME poisoning).
         if not temp_sql_server_exception and _check_cn(cert, conn_name) is None:
+            warn_cn_fallback(
+                conn_name.domain_name, conn_name.get_connection_string()
+            )
             return
         raise ssl.SSLCertVerificationError(
             f"Server certificate does not contain expected name "
@@ -269,6 +300,7 @@ class _CloudSQLSSLContext(ssl.SSLContext):
     _dns_name: str = ""
     _dns_names: tuple[str, ...] = ()
     _database_version: str = ""
+    _on_cn_fallback: Callable[[str, str], None] | None = None
 
     def configure_verification(
         self,
@@ -277,12 +309,14 @@ class _CloudSQLSSLContext(ssl.SSLContext):
         dns_name: str = "",
         dns_names: tuple[str, ...] = (),
         database_version: str = "",
+        on_cn_fallback: Callable[[str, str], None] | None = None,
     ) -> None:
         self._conn_name = conn_name
         self._server_ca_mode = server_ca_mode
         self._dns_name = dns_name
         self._dns_names = dns_names
         self._database_version = database_version
+        self._on_cn_fallback = on_cn_fallback
 
     def _verify_peer_cert(self, der_cert: bytes | None) -> None:
         if self._conn_name is None:
@@ -296,4 +330,5 @@ class _CloudSQLSSLContext(ssl.SSLContext):
             dns_name=self._dns_name,
             dns_names=self._dns_names,
             database_version=self._database_version,
+            on_cn_fallback=self._on_cn_fallback,
         )

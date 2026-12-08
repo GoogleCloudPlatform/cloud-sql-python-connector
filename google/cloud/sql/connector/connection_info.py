@@ -33,6 +33,7 @@ from google.cloud.sql.connector.utils import AsyncTemporaryDirectory
 from google.cloud.sql.connector.utils import write_to_file
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
     import datetime
 
     from google.cloud.sql.connector.enums import IPTypes
@@ -99,7 +100,11 @@ class ConnectionInfo:
             return None
         return self.dns_name or fallback
 
-    async def create_ssl_context(self, enable_iam_auth: bool = False) -> ssl.SSLContext:
+    async def create_ssl_context(
+        self,
+        enable_iam_auth: bool = False,
+        on_cn_fallback: Callable[[str, str], None] | None = None,
+    ) -> ssl.SSLContext:
         """Constructs a SSL/TLS context for the given connection info.
 
         Cache the SSL context to ensure we don't read from disk repeatedly when
@@ -127,6 +132,7 @@ class ConnectionInfo:
             dns_name=self.dns_name,
             dns_names=self.dns_names,
             database_version=self.database_version,
+            on_cn_fallback=on_cn_fallback,
         )
 
         # TODO: remove if/else when Python 3.10 is min version. PEP 644 has been

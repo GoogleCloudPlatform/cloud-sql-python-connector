@@ -2013,3 +2013,56 @@ def test_Connector_close_handles_exception(fake_credentials: Credentials) -> Non
         mock_run.return_value = mock_future
         # Should log and not raise exception
         connector.close()
+
+
+@pytest.mark.asyncio
+async def test_Connector_deduplicates_cn_fallback_warning(
+    fake_credentials: Credentials,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Test Connector logs DNS CN-fallback warning once per (normalized domain, instance)."""
+    import logging
+
+    from google.cloud.sql.connector.tls_verify import format_cn_fallback_warning
+
+    with caplog.at_level(
+        logging.WARNING, logger="google.cloud.sql.connector.tls_verify"
+    ):
+        async with Connector(
+            credentials=fake_credentials,
+            loop=asyncio.get_running_loop(),
+        ) as connector_one:
+            connector_one._warn_cn_fallback_once(
+                "Custom-DB.Example.COM.", "proj:us-central1:inst"
+            )
+            # Same normalized domain + instance must be deduplicated.
+            connector_one._warn_cn_fallback_once(
+                "custom-db.example.com", "proj:us-central1:inst"
+            )
+            # Different domain on the same instance warns again.
+            connector_one._warn_cn_fallback_once(
+                "other.example.com", "proj:us-central1:inst"
+            )
+            # Same domain on a different instance warns again.
+            connector_one._warn_cn_fallback_once(
+                "custom-db.example.com", "proj:us-central1:inst2"
+            )
+
+        # A separate Connector instance tracks its own deduplication state.
+        async with Connector(
+            credentials=fake_credentials,
+            loop=asyncio.get_running_loop(),
+        ) as connector_two:
+            connector_two._warn_cn_fallback_once(
+                "custom-db.example.com", "proj:us-central1:inst"
+            )
+
+    warning_msgs = [
+        r.getMessage() for r in caplog.records if r.levelno == logging.WARNING
+    ]
+    assert warning_msgs == [
+        format_cn_fallback_warning("Custom-DB.Example.COM.", "proj:us-central1:inst"),
+        format_cn_fallback_warning("other.example.com", "proj:us-central1:inst"),
+        format_cn_fallback_warning("custom-db.example.com", "proj:us-central1:inst2"),
+        format_cn_fallback_warning("custom-db.example.com", "proj:us-central1:inst"),
+    ]

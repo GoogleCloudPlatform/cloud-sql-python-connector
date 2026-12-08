@@ -17,6 +17,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import datetime
+import logging
 import socket
 import ssl
 
@@ -32,6 +33,7 @@ import pytest
 from google.cloud.sql.connector.connection_info import ConnectionInfo
 from google.cloud.sql.connector.connection_name import ConnectionName
 from google.cloud.sql.connector.tls_verify import _CloudSQLSSLContext
+from google.cloud.sql.connector.tls_verify import format_cn_fallback_warning
 from google.cloud.sql.connector.tls_verify import is_authorized_domain_name
 from google.cloud.sql.connector.tls_verify import is_cas_managed_certificate
 from google.cloud.sql.connector.tls_verify import (
@@ -856,3 +858,240 @@ async def test_tls_handshake_asyncpg_and_sync_trailing_dot_and_shared_cas_attack
     finally:
         server.close()
         await server.wait_closed()
+
+
+@pytest.mark.parametrize(
+    (
+        "desc",
+        "conn_name",
+        "server_ca_mode",
+        "dns_name",
+        "dns_names",
+        "database_version",
+        "sans",
+        "cns",
+        "expect_err",
+        "expect_warn",
+    ),
+    [
+        (
+            "unauthorized custom domain on GOOGLE_MANAGED_INTERNAL_CA warns on CN fallback",
+            ConnectionName("proj", "us-central1", "inst", "custom-txt.example.com"),
+            "GOOGLE_MANAGED_INTERNAL_CA",
+            "abc.us-central1.sql.goog",
+            ("abc.us-central1.sql.goog",),
+            "POSTGRES_15",
+            ["abc.us-central1.sql.goog."],
+            ["proj:inst"],
+            False,
+            True,
+        ),
+        (
+            "unauthorized custom domain on CA_MODE_UNSPECIFIED warns on CN fallback",
+            ConnectionName("proj", "us-central1", "inst", "custom-txt.example.com"),
+            "CA_MODE_UNSPECIFIED",
+            "abc.us-central1.sql.goog",
+            ("abc.us-central1.sql.goog",),
+            "POSTGRES_15",
+            ["abc.us-central1.sql.goog."],
+            ["proj:inst"],
+            False,
+            True,
+        ),
+        (
+            "authorized domain missing SAN falls back to CN and warns",
+            ConnectionName(
+                "proj", "us-central1", "inst", "abcde.12345.us-central1.sql-psa.goog"
+            ),
+            "GOOGLE_MANAGED_INTERNAL_CA",
+            "abcde.12345.us-central1.sql-psa.goog",
+            ("abcde.12345.us-central1.sql-psa.goog",),
+            "POSTGRES_15",
+            [],
+            ["proj:inst"],
+            False,
+            True,
+        ),
+        (
+            "authorized domain matching SAN does not warn",
+            ConnectionName("proj", "us-central1", "inst", "abc.us-central1.sql.goog"),
+            "GOOGLE_MANAGED_CAS_CA",
+            "abc.us-central1.sql.goog",
+            ("abc.us-central1.sql.goog",),
+            "POSTGRES_15",
+            ["abc.us-central1.sql.goog."],
+            ["proj:inst"],
+            False,
+            False,
+        ),
+        (
+            "plain ICN connection falling back to CN does not warn",
+            ConnectionName("proj", "us-central1", "inst"),
+            "GOOGLE_MANAGED_INTERNAL_CA",
+            "abc.us-central1.sql.goog",
+            ("abc.us-central1.sql.goog",),
+            "POSTGRES_15",
+            None,
+            ["proj:inst"],
+            False,
+            False,
+        ),
+        (
+            "unauthorized custom domain rejected on CAS does not warn",
+            ConnectionName("proj", "us-central1", "inst", "custom-txt.example.com"),
+            "GOOGLE_MANAGED_CAS_CA",
+            "abc.us-central1.sql.goog",
+            ("abc.us-central1.sql.goog",),
+            "POSTGRES_15",
+            ["custom-txt.example.com"],
+            ["proj:inst"],
+            True,
+            False,
+        ),
+        (
+            "unauthorized google-managed domain rejected on internal CA does not warn",
+            ConnectionName(
+                "proj", "us-central1", "inst", "victim.12345.us-central1.sql-psa.goog"
+            ),
+            "GOOGLE_MANAGED_INTERNAL_CA",
+            "abc.us-central1.sql.goog",
+            ("abc.us-central1.sql.goog",),
+            "POSTGRES_15",
+            ["abc.us-central1.sql.goog."],
+            ["proj:inst"],
+            True,
+            False,
+        ),
+        (
+            "unauthorized custom domain with CN mismatch fails and does not warn",
+            ConnectionName("proj", "us-central1", "inst", "custom-txt.example.com"),
+            "GOOGLE_MANAGED_INTERNAL_CA",
+            "abc.us-central1.sql.goog",
+            ("abc.us-central1.sql.goog",),
+            "POSTGRES_15",
+            ["abc.us-central1.sql.goog."],
+            ["other:inst"],
+            True,
+            False,
+        ),
+        (
+            "temporary SQL Server exception without SAN fails and does not warn",
+            ConnectionName(
+                "proj",
+                "us-central1",
+                "inst",
+                "primary.123456789.3dsahufqb8jg4.global.sql-psa.goog",
+            ),
+            "GOOGLE_MANAGED_INTERNAL_CA",
+            "",
+            (),
+            "SQLSERVER_2022_ENTERPRISE",
+            [],
+            ["proj:inst"],
+            True,
+            False,
+        ),
+    ],
+)
+def test_verify_peer_certificate_cn_fallback_warning(
+    desc: str,
+    conn_name: ConnectionName,
+    server_ca_mode: str,
+    dns_name: str,
+    dns_names: tuple[str, ...],
+    database_version: str,
+    sans: list[str] | None,
+    cns: list[str] | None,
+    expect_err: bool,
+    expect_warn: bool,
+) -> None:
+    ca_cert, ca_key, _ = _build_ca()
+    _, der, _, _ = _issue_server_cert(ca_cert, ca_key, sans=sans, cns=cns)
+    warnings: list[tuple[str, str]] = []
+
+    def record_warning(domain: str, instance: str) -> None:
+        warnings.append((domain, instance))
+
+    if expect_err:
+        with pytest.raises(ssl.SSLCertVerificationError):
+            verify_peer_certificate(
+                der,
+                conn_name=conn_name,
+                server_ca_mode=server_ca_mode,
+                dns_name=dns_name,
+                dns_names=dns_names,
+                database_version=database_version,
+                on_cn_fallback=record_warning,
+            )
+    else:
+        verify_peer_certificate(
+            der,
+            conn_name=conn_name,
+            server_ca_mode=server_ca_mode,
+            dns_name=dns_name,
+            dns_names=dns_names,
+            database_version=database_version,
+            on_cn_fallback=record_warning,
+        )
+
+    if expect_warn:
+        assert warnings == [
+            (conn_name.domain_name, conn_name.get_connection_string())
+        ]
+    else:
+        assert warnings == []
+
+
+def test_verify_peer_certificate_default_cn_fallback_logs_warning(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    ca_cert, ca_key, _ = _build_ca()
+    _, der, _, _ = _issue_server_cert(
+        ca_cert, ca_key, sans=["abc.us-central1.sql.goog."], cns=["proj:inst"]
+    )
+    conn_name = ConnectionName("proj", "us-central1", "inst", "custom.example.com")
+
+    with caplog.at_level(
+        logging.WARNING, logger="google.cloud.sql.connector.tls_verify"
+    ):
+        verify_peer_certificate(
+            der,
+            conn_name=conn_name,
+            server_ca_mode="GOOGLE_MANAGED_INTERNAL_CA",
+            dns_name="abc.us-central1.sql.goog",
+            dns_names=("abc.us-central1.sql.goog",),
+        )
+
+    expected_msg = format_cn_fallback_warning("custom.example.com", "proj:us-central1:inst")
+    warning_msgs = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+    assert warning_msgs == [expected_msg]
+
+
+@pytest.mark.asyncio
+async def test_connection_info_create_ssl_context_threads_on_cn_fallback() -> None:
+    ca_cert, ca_key, ca_pem = _build_ca()
+    _, der, _, _ = _issue_server_cert(
+        ca_cert, ca_key, sans=["abc.us-central1.sql.goog."], cns=["proj:inst"]
+    )
+    priv_pem, pub_pem = await generate_keys()
+    client_cert = _issue_client_cert(ca_cert, ca_key, pub_pem)
+    exp = datetime.datetime.now(datetime.UTC) + datetime.timedelta(hours=1)
+    conn_info = ConnectionInfo(
+        ConnectionName("proj", "us-central1", "inst", "custom.example.com"),
+        client_cert,
+        ca_pem,
+        priv_pem,
+        {"PRIMARY": ["127.0.0.1"]},
+        "POSTGRES_15",
+        exp,
+        server_ca_mode="GOOGLE_MANAGED_INTERNAL_CA",
+        dns_name="abc.us-central1.sql.goog",
+        dns_names=("abc.us-central1.sql.goog",),
+    )
+    observed: list[tuple[str, str]] = []
+    ctx = await conn_info.create_ssl_context(
+        on_cn_fallback=lambda domain, instance: observed.append((domain, instance))
+    )
+    assert isinstance(ctx, _CloudSQLSSLContext)
+    ctx._verify_peer_cert(der)
+    assert observed == [("custom.example.com", "proj:us-central1:inst")]
