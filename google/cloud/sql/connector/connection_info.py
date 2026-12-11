@@ -24,10 +24,16 @@ from google.cloud.sql.connector.connection_name import ConnectionName
 from google.cloud.sql.connector.exceptions import CloudSQLConnectionError
 from google.cloud.sql.connector.exceptions import CloudSQLIPTypeError
 from google.cloud.sql.connector.exceptions import TLSVersionError
+from google.cloud.sql.connector.tls_verify import _CloudSQLSSLContext
+from google.cloud.sql.connector.tls_verify import is_authorized_domain_name
+from google.cloud.sql.connector.tls_verify import (
+    is_temporary_sql_server_global_primary_exception,
+)
 from google.cloud.sql.connector.utils import AsyncTemporaryDirectory
 from google.cloud.sql.connector.utils import write_to_file
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
     import datetime
 
     from google.cloud.sql.connector.enums import IPTypes
@@ -73,8 +79,32 @@ class ConnectionInfo:
     database_version: str
     expiration: datetime.datetime
     context: ssl.SSLContext | None = None
+    server_ca_mode: str = ""
+    dns_name: str = ""
+    dns_names: tuple[str, ...] = ()
 
-    async def create_ssl_context(self, enable_iam_auth: bool = False) -> ssl.SSLContext:
+    def tls_server_hostname(self, fallback: str | None = None) -> str | None:
+        """Return the TLS SNI server_hostname, suppressing unauthorized domain names."""
+        domain_name = (
+            self.conn_name.domain_name
+            if isinstance(self.conn_name, ConnectionName)
+            else ""
+        )
+        if domain_name:
+            if is_authorized_domain_name(
+                domain_name, self.dns_names, self.dns_name
+            ) or is_temporary_sql_server_global_primary_exception(
+                domain_name, self.database_version
+            ):
+                return domain_name.removesuffix(".")
+            return None
+        return self.dns_name or fallback
+
+    async def create_ssl_context(
+        self,
+        enable_iam_auth: bool = False,
+        on_cn_fallback: Callable[[str, str], None] | None = None,
+    ) -> ssl.SSLContext:
         """Constructs a SSL/TLS context for the given connection info.
 
         Cache the SSL context to ensure we don't read from disk repeatedly when
@@ -83,16 +113,27 @@ class ConnectionInfo:
         # if SSL context is cached, use it
         if self.context is not None:
             return self.context
-        
+
         if self.server_ca_cert is None:
             raise CloudSQLConnectionError(
                 "Cannot create SSL context: server CA certificate is missing."
             )
 
-        context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        context = _CloudSQLSSLContext(ssl.PROTOCOL_TLS_CLIENT)
 
-        # update ssl.PROTOCOL_TLS_CLIENT default
+        # OpenSSL's built-in check_hostname rejects trailing-dot SANs, legacy
+        # 'project:instance' CNs, and IP-based asyncpg direct_tls connections.
+        # _CloudSQLSSLContext keeps CERT_REQUIRED CA chain verification and runs
+        # custom post-handshake SAN/CN & metadata verification in do_handshake().
         context.check_hostname = False
+        context.configure_verification(
+            conn_name=self.conn_name,
+            server_ca_mode=self.server_ca_mode,
+            dns_name=self.dns_name,
+            dns_names=self.dns_names,
+            database_version=self.database_version,
+            on_cn_fallback=on_cn_fallback,
+        )
 
         # TODO: remove if/else when Python 3.10 is min version. PEP 644 has been
         # implemented. The ssl module requires OpenSSL 1.1.1 or newer.

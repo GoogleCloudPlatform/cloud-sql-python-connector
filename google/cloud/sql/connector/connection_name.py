@@ -17,8 +17,12 @@ import re
 
 # Instance connection name is the format <PROJECT>:<REGION>:<INSTANCE_NAME>
 # Additionally, we have to support legacy "domain-scoped" projects
-# (e.g. "google.com:PROJECT")
-CONN_NAME_REGEX = re.compile("([^:]+(:[^:]+)?):([^:]+):([^:]+)")
+# (e.g. "google.com:PROJECT"). Anchored and restricted to valid identifier
+# characters to prevent Admin API URL path/query/fragment injection from
+# untrusted DNS TXT records.
+CONN_NAME_REGEX = re.compile(
+    r"^((?:[a-zA-Z0-9-]+(?:\.[a-zA-Z0-9-]+)*:)?([a-zA-Z0-9_-]+)):([a-zA-Z0-9_-]+):([a-zA-Z0-9_-]+)$"
+)
 # The domain name pattern in accordance with RFC 1035, RFC 1123 and RFC 2181.
 DOMAIN_NAME_REGEX = re.compile(
     r"^(?:[_a-z0-9](?:[_a-z0-9-]{0,61}[a-z0-9])?\.)+(?:[a-z](?:[a-z0-9-]{0,61}[a-z0-9])?)?$"
@@ -58,16 +62,16 @@ def _parse_connection_name(connection_name: str) -> ConnectionName:
 def _parse_connection_name_with_domain_name(
     connection_name: str, domain_name: str
 ) -> ConnectionName:
-    if CONN_NAME_REGEX.fullmatch(connection_name) is None:
+    match = CONN_NAME_REGEX.fullmatch(connection_name)
+    if match is None:
         raise ValueError(
             "Arg `instance_connection_string` must have "
             "format: PROJECT:REGION:INSTANCE, "
             f"got {connection_name}."
         )
-    connection_name_split = CONN_NAME_REGEX.split(connection_name)
     return ConnectionName(
-        connection_name_split[1],
-        connection_name_split[3],
-        connection_name_split[4],
+        match.group(1),
+        match.group(3),
+        match.group(4),
         domain_name,
     )

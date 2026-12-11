@@ -54,7 +54,7 @@ flags QR AA RD RA
 ;QUESTION
 db.example.com. IN TXT
 ;ANSWER
-db.example.com. 0 IN TXT "test-project:test-region:test-instance"
+db.example.com. 0 IN TXT "v=spf1 include:_spf.google.com ~all"
 db.example.com. 0 IN TXT "my-project:my-region:my-instance"
 ;AUTHORITY
 ;ADDITIONAL
@@ -62,11 +62,8 @@ db.example.com. 0 IN TXT "my-project:my-region:my-instance"
 
 
 async def test_DnsResolver_with_dns_name() -> None:
-    """Test DnsResolver resolves TXT record into proper instance connection name.
-
-    Should sort valid TXT records alphabetically and take first one.
-    """
-    # Patch DNS resolution with valid TXT records
+    """Test DnsResolver resolves single valid TXT record while ignoring non-ICN TXT records."""
+    # Patch DNS resolution with a non-ICN TXT record and one valid TXT record
     with patch("dns.asyncresolver.Resolver.resolve") as mock_connect:
         answer = dns.resolver.Answer(
             "db.example.com",
@@ -77,7 +74,69 @@ async def test_DnsResolver_with_dns_name() -> None:
         mock_connect.return_value = answer
         resolver = DnsResolver()
         resolver.port = 5053
-        # Resolution should return first value sorted alphabetically
+        result = await resolver.resolve("db.example.com")
+        assert result == conn_name_with_domain
+
+
+query_text_multiple_valid = """id 1234
+opcode QUERY
+rcode NOERROR
+flags QR AA RD RA
+;QUESTION
+db.example.com. IN TXT
+;ANSWER
+db.example.com. 0 IN TXT "aaa-attacker:us-central1:rogue-instance"
+db.example.com. 0 IN TXT "my-project:my-region:my-instance"
+;AUTHORITY
+;ADDITIONAL
+"""
+
+
+async def test_DnsResolver_rejects_multiple_valid_txt_records() -> None:
+    """Test DnsResolver fails closed when multiple distinct valid ICNs appear in TXT."""
+    with patch("dns.asyncresolver.Resolver.resolve") as mock_connect:
+        answer = dns.resolver.Answer(
+            "db.example.com",
+            dns.rdatatype.TXT,
+            dns.rdataclass.IN,
+            dns.message.from_text(query_text_multiple_valid),
+        )
+        mock_connect.return_value = answer
+        resolver = DnsResolver()
+        resolver.port = 5053
+        with pytest.raises(
+            DnsResolutionError,
+            match="Multiple valid Cloud SQL instance connection names",
+        ):
+            await resolver.resolve("db.example.com")
+
+
+query_text_multi_string_and_dup = """id 1234
+opcode QUERY
+rcode NOERROR
+flags QR AA RD RA
+;QUESTION
+db.example.com. IN TXT
+;ANSWER
+db.example.com. 0 IN TXT "my-project:" "my-region:my-instance"
+db.example.com. 0 IN TXT "my-project:my-region:my-instance"
+;AUTHORITY
+;ADDITIONAL
+"""
+
+
+async def test_DnsResolver_joins_multi_string_txt_and_deduplicates() -> None:
+    """Test DnsResolver concatenates RFC 1035 multi-string TXT chunks and deduplicates."""
+    with patch("dns.asyncresolver.Resolver.resolve") as mock_connect:
+        answer = dns.resolver.Answer(
+            "db.example.com",
+            dns.rdatatype.TXT,
+            dns.rdataclass.IN,
+            dns.message.from_text(query_text_multi_string_and_dup),
+        )
+        mock_connect.return_value = answer
+        resolver = DnsResolver()
+        resolver.port = 5053
         result = await resolver.resolve("db.example.com")
         assert result == conn_name_with_domain
 
@@ -354,3 +413,32 @@ async def test_DnsResolver_max_depth_reached() -> None:
         with pytest.raises(DnsResolutionError) as exc_info:
             await resolver.resolve(dns_name)
         assert "max resolution depth reached" in str(exc_info.value)
+
+
+async def test_DnsResolver_with_cname_resolving_to_txt_preserves_original_domain() -> None:
+    """Test DnsResolver preserves originally configured domain across CNAME -> TXT."""
+    original_domain = "write.victim.global.sql-psc.goog"
+    cname_target = "attacker.evil.example"
+
+    resolver = DnsResolver()
+
+    async def mock_resolve_txt(name: str) -> list[str]:
+        if name == cname_target:
+            return ["attacker-project:us-central1:rogue-instance"]
+        raise DnsResolutionError("No TXT")
+
+    async def mock_resolve_cname(name: str) -> str:
+        if name == original_domain:
+            return cname_target
+        raise DnsResolutionError("No CNAME")
+
+    with patch.object(
+        resolver, "resolve_txt", AsyncMock(side_effect=mock_resolve_txt)
+    ), patch.object(
+        resolver, "resolve_cname", AsyncMock(side_effect=mock_resolve_cname)
+    ):
+        result = await resolver.resolve(original_domain)
+
+    assert result == ConnectionName(
+        "attacker-project", "us-central1", "rogue-instance", original_domain
+    )

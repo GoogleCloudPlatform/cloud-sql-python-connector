@@ -127,15 +127,30 @@ class DnsResolver(dns.asyncresolver.Resolver):
                     f"Unable to resolve TXT record for `{dns}`"
                 ) from e
 
-            rdata.sort()
+            # Collect distinct valid Cloud SQL instance connection names from TXT
+            # records and fail closed if more than one distinct instance is
+            # advertised. Non-ICN TXT records (e.g., SPF or domain
+            # verification records) are ignored.
+            valid_conns: dict[str, ConnectionName] = {}
             for record in rdata:
                 try:
                     conn_name = _parse_connection_name_with_domain_name(
                         record, dns
                     )
-                    return conn_name
+                    key = conn_name.get_connection_string()
+                    if key not in valid_conns:
+                        valid_conns[key] = conn_name
                 except Exception:  # noqa: BLE001, S112
                     continue
+
+            if len(valid_conns) == 1:
+                return next(iter(valid_conns.values()))
+
+            if len(valid_conns) > 1:
+                raise DnsResolutionError(
+                    "Multiple valid Cloud SQL instance connection names "
+                    f"found in TXT records for `{current}`"
+                )
 
             raise DnsResolutionError(
                 f"Unable to parse TXT record for `{current}` -> `{rdata[0]}`"
@@ -159,7 +174,14 @@ class DnsResolver(dns.asyncresolver.Resolver):
     async def resolve_txt(self, dns: str) -> list[str]:
         try:
             answers = await super().resolve(dns, "TXT", raise_on_no_answer=True)
-            return [record.to_text().strip('"') for record in answers]
+            return [
+                (
+                    b"".join(record.strings).decode("utf-8")
+                    if hasattr(record, "strings")
+                    else record.to_text().strip('"')
+                )
+                for record in answers
+            ]
         except Exception as e:
             raise DnsResolutionError(
                 f"Unable to resolve TXT record for `{dns}`"

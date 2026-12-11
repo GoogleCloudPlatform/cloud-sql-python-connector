@@ -75,6 +75,27 @@ def test_parse_connection_name_bad_conn_name() -> None:
 
 
 @pytest.mark.parametrize(
+    "malicious_name",
+    [
+        "project:region:victim/restart#",
+        "project:region:../../other-project/instances/victim/failover#",
+        "project/evil:region:instance",
+        "..:project:region:instance",
+        "project:region:instance?foo=bar",
+        "project:region:instance%2frestart",
+        "prefix project:region:instance suffix",
+        "google.com:project:region:instance:extra",
+    ],
+)
+def test_parse_connection_name_rejects_injection(malicious_name: str) -> None:
+    """
+    Tests that _parse_connection_name rejects path, query, and fragment injection payloads.
+    """
+    with pytest.raises(ValueError):
+        _parse_connection_name(malicious_name)
+
+
+@pytest.mark.parametrize(
     "connection_name, domain_name, expected",
     [
         (

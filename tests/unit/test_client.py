@@ -612,5 +612,177 @@ async def test_resolve_connect_settings_error_parsing_json(
         await client.close()
 
 
+@pytest.mark.asyncio
+async def test_get_metadata_collects_authoritative_dns_names_and_ca_mode(
+    fake_credentials: Credentials,
+) -> None:
+    """Test _get_metadata collects dnsNames, legacy dnsName, customSubjectAlternativeNames, and serverCaMode."""
+    client = CloudSQLClient(
+        sqladmin_api_endpoint="https://sqladmin.googleapis.com",
+        quota_project=None,
+        credentials=fake_credentials,
+    )
+    get_url = "https://sqladmin.googleapis.com/sql/v1beta4/projects/my-project/instances/my-instance/connectSettings"
+    resp_body = {
+        "ipAddresses": [{"type": "PRIMARY", "ipAddress": "127.0.0.1"}],
+        "region": "my-region",
+        "databaseVersion": "POSTGRES_15",
+        "serverCaCert": {"cert": "ca-cert"},
+        "serverCaMode": "CUSTOMER_MANAGED_CAS_CA",
+        "pscEnabled": True,
+        "dnsName": "legacy.my-region.sql.goog.",
+        "dnsNames": [
+            {
+                "name": "abcde.12345.my-region.sql.goog.",
+                "connectionType": "PRIVATE_SERVICE_CONNECT",
+                "dnsScope": "INSTANCE",
+            },
+            {
+                "name": "write.12345.my-region.sql-psc.goog.",
+                "connectionType": "PRIVATE_SERVICE_CONNECT",
+                "dnsScope": "CLUSTER",
+            },
+            {
+                "name": "ABCDE.12345.MY-REGION.SQL.GOOG",
+                "connectionType": "PRIVATE_SERVICE_CONNECT",
+                "dnsScope": "INSTANCE",
+            },
+            {
+                "name": ".",
+                "connectionType": "PRIVATE_SERVICE_CONNECT",
+                "dnsScope": "INSTANCE",
+            },
+        ],
+        "customSubjectAlternativeNames": [
+            "db.example-customer.com.",
+            "DB.EXAMPLE-CUSTOMER.COM",
+            "alt.example-customer.com",
+        ],
+    }
+
+    with aioresponses() as mocked:
+        mocked.get(get_url, status=200, payload=resp_body)
+        resp = await client._get_metadata("my-project", "my-region", "my-instance")
+
+    assert resp["server_ca_mode"] == "CUSTOMER_MANAGED_CAS_CA"
+    assert resp["dns_name"] == "abcde.12345.my-region.sql.goog"
+    assert resp["dns_names"] == (
+        "abcde.12345.my-region.sql.goog",
+        "write.12345.my-region.sql-psc.goog",
+        "legacy.my-region.sql.goog",
+        "db.example-customer.com",
+        "alt.example-customer.com",
+    )
+    await client.close()
+
+
+@pytest.mark.asyncio
+async def test_get_metadata_filters_google_managed_custom_sans(
+    fake_credentials: Credentials,
+) -> None:
+    """Test _get_metadata ignores Google-managed Cloud SQL domains in customSubjectAlternativeNames."""
+    client = CloudSQLClient(
+        sqladmin_api_endpoint="https://sqladmin.googleapis.com",
+        quota_project=None,
+        credentials=fake_credentials,
+    )
+    get_url = "https://sqladmin.googleapis.com/sql/v1beta4/projects/my-project/instances/my-instance/connectSettings"
+    resp_body = {
+        "ipAddresses": [{"type": "PRIMARY", "ipAddress": "127.0.0.1"}],
+        "region": "my-region",
+        "databaseVersion": "POSTGRES_15",
+        "serverCaCert": {"cert": "ca-cert"},
+        "serverCaMode": "CUSTOMER_MANAGED_CAS_CA",
+        "pscEnabled": True,
+        "dnsName": "legacy.my-region.sql.goog.",
+        "dnsNames": [
+            {
+                "name": "abcde.12345.my-region.sql.goog.",
+                "connectionType": "PRIVATE_SERVICE_CONNECT",
+                "dnsScope": "INSTANCE",
+            },
+        ],
+        "customSubjectAlternativeNames": [
+            "db.example-customer.com",
+            "write.victim-cluster.global.sql-psc.goog",
+            "victim.12345.my-region.sql.goog.",
+            "PRIMARY.123456789.CLUSTER.GLOBAL.SQL-PSA.GOOG",
+            "victim.12345.my-region.sql-psa-autopush.goog",
+            "not-a-google-domain.sql.goog.example.com",
+        ],
+    }
+
+    with aioresponses() as mocked:
+        mocked.get(get_url, status=200, payload=resp_body)
+        resp = await client._get_metadata("my-project", "my-region", "my-instance")
+
+    assert resp["dns_names"] == (
+        "abcde.12345.my-region.sql.goog",
+        "legacy.my-region.sql.goog",
+        "db.example-customer.com",
+        "not-a-google-domain.sql.goog.example.com",
+    )
+    await client.close()
+
+
+@pytest.mark.asyncio
+async def test_client_quotes_path_segments_and_rejects_traversal(
+    fake_credentials: Credentials,
+) -> None:
+    """Test Admin API client percent-encodes injected path/fragment characters and rejects dot segments."""
+    client = CloudSQLClient(
+        sqladmin_api_endpoint="https://sqladmin.googleapis.com",
+        quota_project=None,
+        credentials=fake_credentials,
+    )
+    injected_instance = "victim/restart#frag?foo=bar"
+    encoded_instance = "victim%2Frestart%23frag%3Ffoo%3Dbar"
+    expected_get_url = (
+        f"https://sqladmin.googleapis.com/sql/v1beta4/projects/my-project/"
+        f"instances/{encoded_instance}/connectSettings"
+    )
+    expected_post_url = (
+        f"https://sqladmin.googleapis.com/sql/v1beta4/projects/my-project/"
+        f"instances/{encoded_instance}:generateEphemeralCert"
+    )
+    expected_resolve_url = (
+        "https://sqladmin.googleapis.com/sql/v1beta4/locations/us-central1/"
+        f"dns/{encoded_instance}:resolveConnectSettings"
+    )
+
+    with aioresponses() as mocked:
+        mocked.get(
+            expected_get_url,
+            status=200,
+            payload={
+                "region": "us-central1",
+                "databaseVersion": "POSTGRES_15",
+            },
+        )
+        await client._get_metadata("my-project", "us-central1", injected_instance)
+
+        mocked.post(expected_post_url, status=404, payload={"error": {"message": "not found"}})
+        with pytest.raises(ClientResponseError):
+            await client._get_ephemeral("my-project", injected_instance, "pub-key")
+
+        mocked.get(
+            expected_resolve_url,
+            status=200,
+            payload={"connectionName": "my-project:us-central1:my-instance"},
+        )
+        await client.resolve_connect_settings(injected_instance, "us-central1")
+
+    for bad_seg in ("", ".", ".."):
+        with pytest.raises(ValueError, match="URL path segment"):
+            await client._get_metadata(bad_seg, "us-central1", "my-instance")
+        with pytest.raises(ValueError, match="URL path segment"):
+            await client._get_ephemeral("my-project", bad_seg, "pub-key")
+        with pytest.raises(ValueError, match="URL path segment"):
+            await client.resolve_connect_settings(bad_seg, "us-central1")
+
+    await client.close()
+
+
+
 
 
