@@ -387,6 +387,93 @@ async def test_Connector_remove_cached_bad_instance(
         assert (str(conn_name), False) not in connector._cache
 
 
+@pytest.mark.parametrize("enable_iam_auth", [False, True])
+async def test_Connector_concurrent_failed_connections(
+    fake_credentials: Credentials, enable_iam_auth: bool
+) -> None:
+    """Concurrent failures preserve the error and close the shared cache once."""
+    connect_string = "test-project:test-region:test-instance"
+    both_started = asyncio.Event()
+    started = 0
+
+    async def fail_connect_info():
+        nonlocal started
+        started += 1
+        if started == 2:
+            both_started.set()
+        await both_started.wait()
+        raise ValueError("instance metadata unavailable")
+
+    async with Connector(
+        credentials=fake_credentials, loop=asyncio.get_running_loop()
+    ) as connector:
+        cache = MagicMock(spec=MonitoredCache, closed=False)
+        cache.connect_info.side_effect = fail_connect_info
+        cache_key = (connect_string, enable_iam_auth)
+        connector._cache[cache_key] = cache
+        other_cache = MagicMock(spec=MonitoredCache, closed=False)
+        connector._cache[(connect_string, not enable_iam_auth)] = other_cache
+
+        errors = await asyncio.wait_for(
+            asyncio.gather(
+                *(
+                    connector.connect_async(
+                        connect_string, "pg8000", enable_iam_auth=enable_iam_auth
+                    )
+                    for _ in range(2)
+                ),
+                return_exceptions=True,
+            ),
+            timeout=5,
+        )
+
+        assert all(isinstance(error, ValueError) for error in errors), errors
+        assert all(str(error) == "instance metadata unavailable" for error in errors)
+        assert cache_key not in connector._cache
+        cache.close.assert_awaited_once()
+        assert connector._cache[(connect_string, not enable_iam_auth)] is other_cache
+        other_cache.close.assert_not_awaited()
+
+
+async def test_Connector_failed_connection_preserves_replacement_cache(
+    fake_credentials: Credentials,
+) -> None:
+    """A late failure from an old cache must not remove its replacement."""
+    connect_string = "test-project:test-region:test-instance"
+    cache_key = (connect_string, False)
+    started = asyncio.Event()
+    finish = asyncio.Event()
+
+    async def fail_connect_info():
+        started.set()
+        await finish.wait()
+        raise ValueError("old cache failed")
+
+    async with Connector(
+        credentials=fake_credentials, loop=asyncio.get_running_loop()
+    ) as connector:
+        cache = MagicMock(spec=MonitoredCache, closed=False)
+        cache.connect_info.side_effect = fail_connect_info
+        connector._cache[cache_key] = cache
+        connection = asyncio.create_task(connector.connect_async(connect_string, "pg8000"))
+        try:
+            await asyncio.wait_for(started.wait(), timeout=5)
+            # Another connection removes the failed cache and creates a new one.
+            await connector._remove_cached(*cache_key)
+            replacement = MagicMock(spec=MonitoredCache, closed=False)
+            connector._cache[cache_key] = replacement
+            finish.set()
+            with pytest.raises(ValueError, match="old cache failed"):
+                await asyncio.wait_for(connection, timeout=5)
+
+            assert connector._cache[cache_key] is replacement
+            replacement.close.assert_not_awaited()
+            cache.close.assert_awaited_once()
+        finally:
+            connection.cancel()
+            await asyncio.gather(connection, return_exceptions=True)
+
+
 async def test_Connector_remove_cached_no_ip_type(
     fake_credentials: Credentials, fake_client: CloudSQLClient
 ) -> None:
