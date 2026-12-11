@@ -1,10 +1,10 @@
 certifi==2026.11.20
 cryptography==51.0.1
-filelock==4.4.2
-google-auth==2.63.4
-google-cloud-sql==0.1.5
-idna==3.21
+filelock==4.5.0
+google-auth==2.63.5
+google-cloud-sql==0.1.6
+idna==3.22
 packaging==26.4
 pip==26.3.1
 PyMySQL==1.2.4
-virtualenv==21.17.2
+virtualenv==21.17.3
