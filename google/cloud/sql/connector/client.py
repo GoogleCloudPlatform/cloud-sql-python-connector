@@ -15,6 +15,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Mapping
 import datetime
 import logging
 from typing import Any, TYPE_CHECKING
@@ -58,7 +59,7 @@ def _quote_path_segment(value: str, name: str) -> str:
     return quote(value, safe="")
 
 
-def _collect_authoritative_dns_names(ret_dict: dict[str, Any]) -> tuple[str, ...]:
+def _collect_authoritative_dns_names(ret_dict: Mapping[str, Any]) -> tuple[str, ...]:
     """Collect deduplicated authoritative DNS names from ConnectSettings metadata."""
     seen: set[str] = set()
     collected: list[str] = []
@@ -75,7 +76,7 @@ def _collect_authoritative_dns_names(ret_dict: dict[str, Any]) -> tuple[str, ...
             collected.append(normalized)
 
     for entry in ret_dict.get("dnsNames", []) or []:
-        if isinstance(entry, dict):
+        if isinstance(entry, Mapping):
             add_name(entry.get("name"))
     add_name(ret_dict.get("dnsName"))
     for san in ret_dict.get("customSubjectAlternativeNames", []) or []:
@@ -90,14 +91,14 @@ def _collect_authoritative_dns_names(ret_dict: dict[str, Any]) -> tuple[str, ...
 
 
 def _select_primary_dns_name(
-    ret_dict: dict[str, Any], ip_addresses: dict[str, Any]
+    ret_dict: Mapping[str, Any], ip_addresses: Mapping[str, Any]
 ) -> str:
     """Select the primary instance DNS name for TLS SAN verification."""
     psc_ips = ip_addresses.get("PSC")
     if psc_ips:
         return str(psc_ips[0]).removesuffix(".")
     for entry in ret_dict.get("dnsNames", []) or []:
-        if isinstance(entry, dict) and isinstance(entry.get("name"), str):
+        if isinstance(entry, Mapping) and isinstance(entry.get("name"), str):
             candidate = entry["name"].removesuffix(".")
             if candidate:
                 return candidate

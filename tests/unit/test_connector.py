@@ -1788,6 +1788,7 @@ async def test_Connector_connect_async_sqldata_incompatible_driver(
 async def test_Connector_connect_async_sqldata_domain_name_and_error_cleanup(
     fake_credentials: Credentials,
     fake_client: CloudSQLClient,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Test that connecting with SQL_DATA and a domain name manages socket cache and cleans up on error."""
     from google.cloud.sql.connector.resolver import DnsResolver
@@ -1813,7 +1814,7 @@ async def test_Connector_connect_async_sqldata_domain_name_and_error_cleanup(
             ip_type=IPTypes.SQL_DATA,
             resolver=DnsResolver,
         ) as connector:
-            fake_client.instance.dns_names = ["db.example.com"]
+            monkeypatch.setattr(fake_client.instance, "dns_names", ["db.example.com"])
             connector._client = fake_client
 
             with patch(
@@ -1902,6 +1903,7 @@ async def test_Connector_connect_async_sqldata_fallback_and_callbacks(
 async def test_Connector_connect_async_sqldata_domain_verification(
     fake_credentials: Credentials,
     fake_client: CloudSQLClient,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Test SQL_DATA verifies DNS-resolved domain names against authoritative metadata."""
     from google.cloud.sql.connector.resolver import DnsResolver
@@ -1914,7 +1916,7 @@ async def test_Connector_connect_async_sqldata_domain_verification(
     mock_sqldata_client._on_close_callbacks = []
 
     authorized_domain = "write.cluster.global.sql-psc.goog"
-    fake_client.instance.dns_names = [authorized_domain + "."]
+    monkeypatch.setattr(fake_client.instance, "dns_names", [authorized_domain + "."])
 
     with patch(
         "google.cloud.sql.connector.resolver.DnsResolver.resolve",
@@ -1959,6 +1961,7 @@ async def test_Connector_connect_async_sqldata_domain_verification(
 async def test_Connector_connect_async_sqldata_domain_verification_unauthorized(
     fake_credentials: Credentials,
     fake_client: CloudSQLClient,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Test SQL_DATA rejects unauthorized DNS-resolved domain before opening stream."""
     from google.cloud.sql.connector.resolver import DnsResolver
@@ -1969,7 +1972,9 @@ async def test_Connector_connect_async_sqldata_domain_verification_unauthorized(
     mock_sqldata_client_unauth._on_close_callbacks = []
 
     poisoned_domain = "write.victim.global.sql-psc.goog"
-    fake_client.instance.dns_names = ["rogue.12345.test-region.sql-psc.goog."]
+    monkeypatch.setattr(
+        fake_client.instance, "dns_names", ["rogue.12345.test-region.sql-psc.goog."]
+    )
 
     with patch(
         "google.cloud.sql.connector.resolver.DnsResolver.resolve",

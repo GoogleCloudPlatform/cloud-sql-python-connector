@@ -12,6 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+"""Peer TLS certificate identity verification helpers for Cloud SQL connections."""
+
 from __future__ import annotations
 
 from collections.abc import Callable
@@ -94,7 +96,7 @@ def is_cas_managed_certificate(server_ca_mode: str) -> bool:
 
 def is_authorized_domain_name(
     domain_name: str,
-    dns_names: tuple[str, ...],
+    dns_names: Sequence[str],
     dns_name: str = "",
 ) -> bool:
     """Return True if domain_name matches an authoritative DNS name in metadata."""
@@ -102,7 +104,7 @@ def is_authorized_domain_name(
     if not normalized_domain:
         return False
 
-    allowed: tuple[str, ...]
+    allowed: Sequence[str]
     if dns_names:
         allowed = dns_names
     elif dns_name:
@@ -204,97 +206,70 @@ def _check_cn(cert: x509.Certificate, conn_name: ConnectionName) -> str | None:
     return f"Server certificate had multiple CNs {cns!r}, expected {expected_cn!r}"
 
 
-def verify_peer_certificate(
-    der_cert: bytes | None,
+def _verify_domain_certificate(
+    cert: x509.Certificate,
     conn_name: ConnectionName,
-    server_ca_mode: str = "",
-    dns_name: str = "",
-    dns_names: tuple[str, ...] = (),
-    database_version: str = "",
-    on_cn_fallback: Callable[[str, str], None] | None = None,
+    *,
+    is_cas: bool,
+    dns_name: str,
+    dns_names: Sequence[str],
+    database_version: str,
+    on_cn_fallback: Callable[[str, str], None] | None,
 ) -> None:
-    """Verify the peer server certificate identity after OpenSSL CA chain validation.
-
-    This handles Cloud SQL server certificate deviations from OpenSSL's built-in
-    check_hostname verification:
-      - Trailing dots in server certificate dNSName SAN entries (e.g. '*.sql.goog.').
-      - Legacy GOOGLE_MANAGED_INTERNAL_CA certificates using Subject.CN = 'project:instance'.
-      - IP-based connections (including asyncpg direct_tls) where server_hostname is an IP.
-
-    When conn_name.domain_name is configured, it must appear in the resolved target
-    instance's authoritative ConnectSettings metadata (dnsNames, legacy dnsName, or
-    customSubjectAlternativeNames). On CAS-managed instances, or whenever the configured
-    domain is a Google-managed Cloud SQL domain (*.sql*.goog), unauthorized domain names
-    fail closed immediately; on legacy per-instance internal CA instances with customer
-    custom domains, SAN checking is skipped and verification falls back strictly to
-    Subject.CN. Whenever a configured domain falls back to Subject.CN and succeeds,
-    on_cn_fallback (defaulting to log_cn_fallback_warning) is invoked.
-
-    Raises:
-        ssl.SSLCertVerificationError: If the peer certificate identity is invalid.
-    """
-    if not der_cert:
-        raise ssl.SSLCertVerificationError("Server certificate is missing")
-
-    try:
-        cert = x509.load_der_x509_certificate(der_cert)
-    except Exception as exc:
-        raise ssl.SSLCertVerificationError(
-            f"Failed to parse peer certificate: {exc}"
-        ) from exc
-
-    is_cas = is_cas_managed_certificate(server_ca_mode)
-
-    if conn_name.domain_name:
-        warn_cn_fallback = (
-            on_cn_fallback if on_cn_fallback is not None else log_cn_fallback_warning
+    """Verify peer certificate identity for a domain-name connection."""
+    warn_cn_fallback = (
+        on_cn_fallback if on_cn_fallback is not None else log_cn_fallback_warning
+    )
+    authorized = is_authorized_domain_name(conn_name.domain_name, dns_names, dns_name)
+    temp_sql_server_exception = (
+        not authorized
+        and is_temporary_sql_server_global_primary_exception(
+            conn_name.domain_name,
+            database_version,
+            dns_names=dns_names,
+            dns_name=dns_name,
+            is_cas=is_cas,
         )
-        authorized = is_authorized_domain_name(
-            conn_name.domain_name, dns_names, dns_name
-        )
-        temp_sql_server_exception = (
-            not authorized
-            and is_temporary_sql_server_global_primary_exception(
-                conn_name.domain_name,
-                database_version,
-                dns_names=dns_names,
-                dns_name=dns_name,
-                is_cas=is_cas,
+    )
+    if not authorized and not temp_sql_server_exception:
+        if is_cas or is_google_managed_cloud_sql_domain(conn_name.domain_name):
+            raise ssl.SSLCertVerificationError(
+                f"Configured domain name {conn_name.domain_name!r} is not listed "
+                f"in the instance metadata for {conn_name.get_connection_string()}"
             )
-        )
-        if not authorized and not temp_sql_server_exception:
-            if is_cas or is_google_managed_cloud_sql_domain(conn_name.domain_name):
-                raise ssl.SSLCertVerificationError(
-                    f"Configured domain name {conn_name.domain_name!r} is not listed "
-                    f"in the instance metadata for {conn_name.get_connection_string()}"
-                )
-            cn_err = _check_cn(cert, conn_name)
-            if cn_err is not None:
-                raise ssl.SSLCertVerificationError(cn_err)
-            warn_cn_fallback(
-                conn_name.domain_name, conn_name.get_connection_string()
-            )
-            return
+        cn_err = _check_cn(cert, conn_name)
+        if cn_err is not None:
+            raise ssl.SSLCertVerificationError(cn_err)
+        warn_cn_fallback(conn_name.domain_name, conn_name.get_connection_string())
+        return
 
-        if _check_san(cert, conn_name.domain_name):
-            return
-        # Skip Subject.CN fallback for CAS-managed certificates and for the
-        # temporary SQL Server globalPrimaryDnsName exception, which requires a
-        # strict SAN match.
-        if (
-            not is_cas
-            and not temp_sql_server_exception
-            and _check_cn(cert, conn_name) is None
-        ):
-            warn_cn_fallback(
-                conn_name.domain_name, conn_name.get_connection_string()
-            )
-            return
-        raise ssl.SSLCertVerificationError(
-            f"Server certificate does not contain expected name "
-            f"{conn_name.domain_name!r} for {conn_name.get_connection_string()}"
-        )
+    if _check_san(cert, conn_name.domain_name):
+        return
+    # Skip Subject.CN fallback for CAS-managed certificates and for the
+    # temporary SQL Server globalPrimaryDnsName exception, which requires a
+    # strict SAN match.
+    if (
+        not is_cas
+        and not temp_sql_server_exception
+        and _check_cn(cert, conn_name) is None
+    ):
+        warn_cn_fallback(conn_name.domain_name, conn_name.get_connection_string())
+        return
+    raise ssl.SSLCertVerificationError(
+        f"Server certificate does not contain expected name "
+        f"{conn_name.domain_name!r} for {conn_name.get_connection_string()}"
+    )
 
+
+def _verify_instance_certificate(
+    cert: x509.Certificate,
+    conn_name: ConnectionName,
+    *,
+    is_cas: bool,
+    dns_name: str,
+    dns_names: Sequence[str],
+) -> None:
+    """Verify peer certificate identity for an instance connection name."""
     candidates: list[str] = []
     seen: set[str] = set()
     for raw_dns in (dns_name, *dns_names):
@@ -330,10 +305,73 @@ def verify_peer_certificate(
         raise ssl.SSLCertVerificationError(cn_err)
 
 
+def verify_peer_certificate(
+    der_cert: bytes | None,
+    conn_name: ConnectionName,
+    server_ca_mode: str = "",
+    dns_name: str = "",
+    dns_names: Sequence[str] = (),
+    database_version: str = "",
+    on_cn_fallback: Callable[[str, str], None] | None = None,
+) -> None:
+    """Verify the peer server certificate identity after OpenSSL CA chain validation.
+
+    This handles Cloud SQL server certificate deviations from OpenSSL's built-in
+    check_hostname verification:
+      - Trailing dots in server certificate dNSName SAN entries (e.g. '*.sql.goog.').
+      - Legacy GOOGLE_MANAGED_INTERNAL_CA certificates using Subject.CN = 'project:instance'.
+      - IP-based connections (including asyncpg direct_tls) where server_hostname is an IP.
+
+    When conn_name.domain_name is configured, it must appear in the resolved target
+    instance's authoritative ConnectSettings metadata (dnsNames, legacy dnsName, or
+    customSubjectAlternativeNames). CAS-managed instances never fall back to Subject.CN.
+    On CAS-managed instances, or whenever the configured domain is a Google-managed
+    Cloud SQL domain (*.sql*.goog), unauthorized domain names fail closed immediately;
+    on legacy per-instance internal CA instances with customer custom domains, SAN
+    checking is skipped and verification falls back strictly to Subject.CN. Whenever a
+    configured domain falls back to Subject.CN and succeeds, on_cn_fallback (defaulting
+    to log_cn_fallback_warning) is invoked.
+
+    Raises:
+        ssl.SSLCertVerificationError: If the peer certificate identity is invalid.
+    """
+    if not der_cert:
+        raise ssl.SSLCertVerificationError("Server certificate is missing")
+
+    try:
+        cert = x509.load_der_x509_certificate(der_cert)
+    except Exception as exc:
+        raise ssl.SSLCertVerificationError(
+            f"Failed to parse peer certificate: {exc}"
+        ) from exc
+
+    is_cas = is_cas_managed_certificate(server_ca_mode)
+    if conn_name.domain_name:
+        _verify_domain_certificate(
+            cert,
+            conn_name,
+            is_cas=is_cas,
+            dns_name=dns_name,
+            dns_names=dns_names,
+            database_version=database_version,
+            on_cn_fallback=on_cn_fallback,
+        )
+        return
+
+    _verify_instance_certificate(
+        cert,
+        conn_name,
+        is_cas=is_cas,
+        dns_name=dns_name,
+        dns_names=dns_names,
+    )
+
+
 class _VerifyingSSLSocket(ssl.SSLSocket):
     """SSLSocket subclass running custom Cloud SQL peer certificate verification."""
 
     def do_handshake(self, *args: Any, **kwargs: Any) -> None:
+        """Complete the TLS handshake and verify the peer certificate identity."""
         super().do_handshake(*args, **kwargs)
         if isinstance(self.context, _CloudSQLSSLContext):
             self.context._verify_peer_cert(self.getpeercert(binary_form=True))
@@ -348,6 +386,7 @@ class _VerifyingSSLObject(ssl.SSLObject):
     """
 
     def do_handshake(self) -> None:
+        """Complete the TLS handshake and verify the peer certificate identity."""
         super().do_handshake()
         if isinstance(self.context, _CloudSQLSSLContext):
             self.context._verify_peer_cert(self.getpeercert(binary_form=True))
@@ -371,18 +410,20 @@ class _CloudSQLSSLContext(ssl.SSLContext):
         conn_name: ConnectionName,
         server_ca_mode: str = "",
         dns_name: str = "",
-        dns_names: tuple[str, ...] = (),
+        dns_names: Sequence[str] = (),
         database_version: str = "",
         on_cn_fallback: Callable[[str, str], None] | None = None,
     ) -> None:
+        """Store instance metadata used to verify the peer certificate after handshake."""
         self._conn_name = conn_name
         self._server_ca_mode = server_ca_mode
         self._dns_name = dns_name
-        self._dns_names = dns_names
+        self._dns_names = tuple(dns_names)
         self._database_version = database_version
         self._on_cn_fallback = on_cn_fallback
 
     def _verify_peer_cert(self, der_cert: bytes | None) -> None:
+        """Validate the DER-encoded peer certificate against configured metadata."""
         if self._conn_name is None:
             raise ssl.SSLCertVerificationError(
                 "Cloud SQL SSLContext is missing instance verification metadata"
