@@ -195,6 +195,32 @@ def test_helper_functions() -> None:
     assert is_temporary_sql_server_global_primary_exception(
         "PRIMARY.123456789.3DSAHUFQB8JG4.GLOBAL.SQL-PSA-AUTOPUSH.GOOG.",
         "SQLSERVER_2022_ENTERPRISE",
+        dns_names=("abcde.3dsahufqb8jg4.us-central1.sql-psa-autopush.goog.",),
+        is_cas=True,
+    )
+    assert is_temporary_sql_server_global_primary_exception(
+        "primary.123456789.3dsahufqb8jg4.global.sql-psa.goog",
+        "SQLSERVER_2022_ENTERPRISE",
+        dns_name="abcde.3dsahufqb8jg4.us-central1.sql-psa.goog",
+        is_cas=True,
+    )
+    assert not is_temporary_sql_server_global_primary_exception(
+        "primary.123456789.3dsahufqb8jg4.global.sql-psa.goog",
+        "SQLSERVER_2022_ENTERPRISE",
+        dns_names=("abcde.otherproj9999.us-central1.sql-psa.goog",),
+        is_cas=True,
+    )
+    assert not is_temporary_sql_server_global_primary_exception(
+        "primary.123456789.3dsahufqb8jg4.global.sql-psa.goog",
+        "SQLSERVER_2022_ENTERPRISE",
+        dns_names=(),
+        is_cas=True,
+    )
+    assert not is_temporary_sql_server_global_primary_exception(
+        "primary.123456789.3dsahufqb8jg4.global.sql-psa.goog",
+        "SQLSERVER_2022_ENTERPRISE",
+        dns_names=("abcde.3dsahufqb8jg4.global.sql-psa.goog",),
+        is_cas=True,
     )
     assert not is_temporary_sql_server_global_primary_exception(
         "primary.123456789.3dsahufqb8jg4.global.sql-psa.goog",
@@ -407,6 +433,56 @@ def test_helper_functions() -> None:
             ["proj:inst", "evil:inst"],
             False,
         ),
+        (
+            "CAS domain-name SAN mismatch skips CN fallback",
+            ConnectionName("proj", "us-central1", "inst", "abc.us-central1.sql.goog"),
+            "GOOGLE_MANAGED_CAS_CA",
+            "abc.us-central1.sql.goog",
+            ("abc.us-central1.sql.goog",),
+            ["other.us-central1.sql.goog."],
+            ["proj:inst"],
+            False,
+        ),
+        (
+            "CAS ICN SAN mismatch skips CN fallback",
+            ConnectionName("proj", "us-central1", "inst"),
+            "GOOGLE_MANAGED_CAS_CA",
+            "abc.us-central1.sql.goog",
+            ("abc.us-central1.sql.goog",),
+            ["other.us-central1.sql.goog."],
+            ["proj:inst"],
+            False,
+        ),
+        (
+            "CAS ICN empty DNS names skips CN fallback",
+            ConnectionName("proj", "us-central1", "inst"),
+            "GOOGLE_MANAGED_CAS_CA",
+            "",
+            (),
+            None,
+            ["proj:inst"],
+            False,
+        ),
+        (
+            "ICN mode matches secondary entry in dns_names when primary absent from SAN",
+            ConnectionName("proj", "us-central1", "inst"),
+            "GOOGLE_MANAGED_CAS_CA",
+            "primary.us-central1.sql.goog",
+            ("primary.us-central1.sql.goog", "secondary.us-central1.sql-psc.goog"),
+            ["secondary.us-central1.sql-psc.goog."],
+            None,
+            True,
+        ),
+        (
+            "ICN mode matches secondary entry when dns_name is empty and skips empty/root-dot",
+            ConnectionName("proj", "us-central1", "inst"),
+            "GOOGLE_MANAGED_CAS_CA",
+            "",
+            ("", ".", "primary.us-central1.sql.goog", "secondary.us-central1.sql.goog"),
+            ["secondary.us-central1.sql.goog"],
+            None,
+            True,
+        ),
     ],
 )
 def test_verify_peer_certificate_matrix(
@@ -451,6 +527,65 @@ def test_verify_peer_certificate_missing_and_invalid_der() -> None:
     unconfigured = _CloudSQLSSLContext(ssl.PROTOCOL_TLS_CLIENT)
     with pytest.raises(ssl.SSLCertVerificationError, match="missing instance"):
         unconfigured._verify_peer_cert(b"anything")
+
+
+def test_verify_peer_certificate_cas_and_icn_candidate_errors() -> None:
+    ca_cert, ca_key, _ = _build_ca()
+    conn_icn = ConnectionName("proj", "us-central1", "inst")
+    _, cn_only_der, _, _ = _issue_server_cert(ca_cert, ca_key, cns=["proj:inst"])
+
+    with pytest.raises(
+        ssl.SSLCertVerificationError,
+        match="Instance metadata has no DNS name for proj:us-central1:inst",
+    ):
+        verify_peer_certificate(
+            cn_only_der,
+            conn_name=conn_icn,
+            server_ca_mode="GOOGLE_MANAGED_CAS_CA",
+            dns_name="",
+            dns_names=(),
+        )
+
+    with pytest.raises(
+        ssl.SSLCertVerificationError,
+        match="Instance metadata has no DNS name for proj:us-central1:inst",
+    ):
+        verify_peer_certificate(
+            cn_only_der,
+            conn_name=conn_icn,
+            server_ca_mode="CUSTOMER_MANAGED_CAS_CA",
+            dns_name=".",
+            dns_names=("", "."),
+        )
+
+    with pytest.raises(ssl.SSLCertVerificationError) as exc_info:
+        verify_peer_certificate(
+            cn_only_der,
+            conn_name=conn_icn,
+            server_ca_mode="GOOGLE_MANAGED_CAS_CA",
+            dns_name="first.us-central1.sql.goog",
+            dns_names=(
+                "FIRST.US-CENTRAL1.SQL.GOOG.",
+                "second.us-central1.sql-psc.goog",
+            ),
+        )
+    err_msg = str(exc_info.value)
+    assert "expected name" in err_msg
+    assert "first.us-central1.sql.goog" in err_msg
+    assert "second.us-central1.sql-psc.goog" in err_msg
+
+    warnings: list[tuple[str, str]] = []
+    conn_domain = ConnectionName("proj", "us-central1", "inst", "db.example.com")
+    with pytest.raises(ssl.SSLCertVerificationError, match="expected name"):
+        verify_peer_certificate(
+            cn_only_der,
+            conn_name=conn_domain,
+            server_ca_mode="CUSTOMER_MANAGED_CAS_CA",
+            dns_name="first.us-central1.sql.goog",
+            dns_names=("first.us-central1.sql.goog", "db.example.com"),
+            on_cn_fallback=lambda d, i: warnings.append((d, i)),
+        )
+    assert warnings == []
 
 
 def test_tls_server_hostname_suppresses_unauthorized_sni() -> None:
@@ -512,22 +647,72 @@ def test_tls_server_hostname_suppresses_unauthorized_sni() -> None:
         "SQLSERVER_2022_ENTERPRISE",
         exp,
         server_ca_mode="GOOGLE_MANAGED_CAS_CA",
-        dns_name="",
-        dns_names=(),
+        dns_name="abcde.3dsahufqb8jg4.us-central1.sql-psa.goog",
+        dns_names=("abcde.3dsahufqb8jg4.us-central1.sql-psa.goog",),
     )
     assert (
         sqlserver_global.tls_server_hostname("127.0.0.1")
         == "primary.123456789.3dsahufqb8jg4.global.sql-psa.goog"
     )
 
+    sqlserver_global_empty_cas = ConnectionInfo(
+        ConnectionName(
+            "proj",
+            "us-central1",
+            "inst",
+            "primary.123456789.3dsahufqb8jg4.global.sql-psa.goog.",
+        ),
+        "cert",
+        "ca",
+        b"key",
+        {},
+        "SQLSERVER_2022_ENTERPRISE",
+        exp,
+        server_ca_mode="GOOGLE_MANAGED_CAS_CA",
+        dns_name="",
+        dns_names=(),
+    )
+    assert sqlserver_global_empty_cas.tls_server_hostname("127.0.0.1") is None
+
+    sqlserver_global_other_project = ConnectionInfo(
+        ConnectionName(
+            "proj",
+            "us-central1",
+            "inst",
+            "primary.123456789.3dsahufqb8jg4.global.sql-psa.goog.",
+        ),
+        "cert",
+        "ca",
+        b"key",
+        {},
+        "SQLSERVER_2022_ENTERPRISE",
+        exp,
+        server_ca_mode="GOOGLE_MANAGED_CAS_CA",
+        dns_name="abcde.otherproj9999.us-central1.sql-psa.goog",
+        dns_names=("abcde.otherproj9999.us-central1.sql-psa.goog",),
+    )
+    assert sqlserver_global_other_project.tls_server_hostname("127.0.0.1") is None
+
 
 @pytest.mark.parametrize(
-    ("desc", "domain_name", "database_version", "sans", "valid"),
+    (
+        "desc",
+        "domain_name",
+        "database_version",
+        "server_ca_mode",
+        "dns_name",
+        "dns_names",
+        "sans",
+        "valid",
+    ),
     [
         (
-            "SQL Server globalPrimaryDnsName allowed with empty dnsNames under CAS",
+            "SQL Server globalPrimaryDnsName allowed with matching project label under CAS",
             "primary.123456789.3dsahufqb8jg4.global.sql-psa.goog",
             "SQLSERVER_2022_ENTERPRISE",
+            "GOOGLE_MANAGED_CAS_CA",
+            "",
+            ("abcde.3dsahufqb8jg4.us-central1.sql-psa.goog.",),
             ["primary.123456789.3dsahufqb8jg4.global.sql-psa.goog."],
             True,
         ),
@@ -535,13 +720,79 @@ def test_tls_server_hostname_suppresses_unauthorized_sni() -> None:
             "SQL Server autopush globalPrimaryDnsName allowed case-insensitively with trailing dot",
             "PRIMARY.123456789.3DSAHUFQB8JG4.GLOBAL.SQL-PSA-AUTOPUSH.GOOG.",
             "SQLSERVER_2022_ENTERPRISE",
+            "GOOGLE_MANAGED_CAS_CA",
+            "",
+            ("abcde.3dsahufqb8jg4.us-central1.sql-psa-autopush.goog.",),
             ["primary.123456789.3dsahufqb8jg4.global.sql-psa-autopush.goog."],
             True,
+        ),
+        (
+            "SQL Server globalPrimaryDnsName matches regional dns_name when dns_names empty",
+            "primary.123456789.3dsahufqb8jg4.global.sql-psa.goog",
+            "SQLSERVER_2022_ENTERPRISE",
+            "GOOGLE_MANAGED_CAS_CA",
+            "abcde.3dsahufqb8jg4.us-central1.sql.goog",
+            (),
+            ["primary.123456789.3dsahufqb8jg4.global.sql-psa.goog."],
+            True,
+        ),
+        (
+            "SQL Server globalPrimaryDnsName rejected on mismatched project label under CAS",
+            "primary.123456789.3dsahufqb8jg4.global.sql-psa.goog",
+            "SQLSERVER_2022_ENTERPRISE",
+            "GOOGLE_MANAGED_CAS_CA",
+            "",
+            ("abcde.otherproj9999.us-central1.sql-psa.goog",),
+            ["primary.123456789.3dsahufqb8jg4.global.sql-psa.goog."],
+            False,
+        ),
+        (
+            "SQL Server globalPrimaryDnsName rejected on mismatched project label under internal CA",
+            "primary.123456789.3dsahufqb8jg4.global.sql-psa.goog",
+            "SQLSERVER_2022_ENTERPRISE",
+            "GOOGLE_MANAGED_INTERNAL_CA",
+            "",
+            ("abcde.otherproj9999.us-central1.sql-psa.goog",),
+            ["primary.123456789.3dsahufqb8jg4.global.sql-psa.goog."],
+            False,
+        ),
+        (
+            "SQL Server globalPrimaryDnsName rejected with empty dnsNames under CAS",
+            "primary.123456789.3dsahufqb8jg4.global.sql-psa.goog",
+            "SQLSERVER_2022_ENTERPRISE",
+            "GOOGLE_MANAGED_CAS_CA",
+            "",
+            (),
+            ["primary.123456789.3dsahufqb8jg4.global.sql-psa.goog."],
+            False,
+        ),
+        (
+            "SQL Server globalPrimaryDnsName allowed with empty dnsNames under internal CA when SAN matches",
+            "primary.123456789.3dsahufqb8jg4.global.sql-psa.goog",
+            "SQLSERVER_2022_ENTERPRISE",
+            "GOOGLE_MANAGED_INTERNAL_CA",
+            "",
+            (),
+            ["primary.123456789.3dsahufqb8jg4.global.sql-psa.goog."],
+            True,
+        ),
+        (
+            "SQL Server globalPrimaryDnsName rejected with global-only dnsNames under CAS",
+            "primary.123456789.3dsahufqb8jg4.global.sql-psa.goog",
+            "SQLSERVER_2022_ENTERPRISE",
+            "GOOGLE_MANAGED_CAS_CA",
+            "",
+            ("abcde.3dsahufqb8jg4.global.sql-psa.goog",),
+            ["primary.123456789.3dsahufqb8jg4.global.sql-psa.goog."],
+            False,
         ),
         (
             "SQL Server globalPrimaryDnsName still rejects mismatched SAN",
             "primary.123456789.3dsahufqb8jg4.global.sql-psa.goog",
             "SQLSERVER_2022_ENTERPRISE",
+            "GOOGLE_MANAGED_CAS_CA",
+            "",
+            ("abcde.3dsahufqb8jg4.us-central1.sql-psa.goog",),
             ["primary.999999999.3dsahufqb8jg4.global.sql-psa.goog."],
             False,
         ),
@@ -549,6 +800,9 @@ def test_tls_server_hostname_suppresses_unauthorized_sni() -> None:
             "SQL Server custom domain not in metadata still rejected under CAS",
             "db.example-customer.com",
             "SQLSERVER_2022_ENTERPRISE",
+            "GOOGLE_MANAGED_CAS_CA",
+            "",
+            ("abcde.3dsahufqb8jg4.us-central1.sql-psa.goog",),
             ["db.example-customer.com"],
             False,
         ),
@@ -556,6 +810,9 @@ def test_tls_server_hostname_suppresses_unauthorized_sni() -> None:
             "Postgres does not get SQL Server globalPrimaryDnsName exception",
             "primary.123456789.3dsahufqb8jg4.global.sql-psa.goog",
             "POSTGRES_15",
+            "GOOGLE_MANAGED_CAS_CA",
+            "",
+            ("abcde.3dsahufqb8jg4.us-central1.sql-psa.goog",),
             ["primary.123456789.3dsahufqb8jg4.global.sql-psa.goog."],
             False,
         ),
@@ -563,14 +820,20 @@ def test_tls_server_hostname_suppresses_unauthorized_sni() -> None:
             "MySQL does not get SQL Server globalPrimaryDnsName exception",
             "primary.123456789.3dsahufqb8jg4.global.sql-psa.goog",
             "MYSQL_8_0",
+            "GOOGLE_MANAGED_CAS_CA",
+            "",
+            ("abcde.3dsahufqb8jg4.us-central1.sql-psa.goog",),
             ["primary.123456789.3dsahufqb8jg4.global.sql-psa.goog."],
             False,
         ),
         (
-            "SQL Server subdomain spoof of globalPrimaryDnsName rejected under CAS",
-            "evil.primary.123456789.3dsahufqb8jg4.global.sql-psa.goog",
+            "SQL Server extra subdomain prefix of globalPrimaryDnsName rejected under CAS",
+            "extra.primary.123456789.3dsahufqb8jg4.global.sql-psa.goog",
             "SQLSERVER_2022_ENTERPRISE",
-            ["evil.primary.123456789.3dsahufqb8jg4.global.sql-psa.goog"],
+            "GOOGLE_MANAGED_CAS_CA",
+            "",
+            ("abcde.3dsahufqb8jg4.us-central1.sql-psa.goog",),
+            ["extra.primary.123456789.3dsahufqb8jg4.global.sql-psa.goog"],
             False,
         ),
     ],
@@ -579,6 +842,9 @@ def test_verify_peer_certificate_sqlserver_temporary_exception(
     desc: str,
     domain_name: str,
     database_version: str,
+    server_ca_mode: str,
+    dns_name: str,
+    dns_names: tuple[str, ...],
     sans: list[str],
     valid: bool,
 ) -> None:
@@ -590,9 +856,9 @@ def test_verify_peer_certificate_sqlserver_temporary_exception(
         verify_peer_certificate(
             der,
             conn_name=conn_name,
-            server_ca_mode="GOOGLE_MANAGED_CAS_CA",
-            dns_name="",
-            dns_names=(),
+            server_ca_mode=server_ca_mode,
+            dns_name=dns_name,
+            dns_names=dns_names,
             database_version=database_version,
         )
     else:
@@ -600,9 +866,9 @@ def test_verify_peer_certificate_sqlserver_temporary_exception(
             verify_peer_certificate(
                 der,
                 conn_name=conn_name,
-                server_ca_mode="GOOGLE_MANAGED_CAS_CA",
-                dns_name="",
-                dns_names=(),
+                server_ca_mode=server_ca_mode,
+                dns_name=dns_name,
+                dns_names=dns_names,
                 database_version=database_version,
             )
 

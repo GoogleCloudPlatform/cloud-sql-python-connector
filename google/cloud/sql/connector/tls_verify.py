@@ -15,6 +15,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from collections.abc import Sequence
 import logging
 import re
 import ssl
@@ -32,7 +33,12 @@ _CA_MODE_UNSPECIFIED = "CA_MODE_UNSPECIFIED"
 # TODO: Remove this temporary pattern once ConnectSettings.dnsNames
 # includes SQL Server Enterprise Plus globalPrimaryDnsName in production.
 _SQL_SERVER_GLOBAL_PRIMARY_DNS_RE = re.compile(
-    r"^primary\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.global\.sql-psa(?:-autopush)?\.goog$"
+    r"^primary\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)\.global\.sql-psa(?:-autopush)?\.goog$"
+)
+# Matches regional Google-managed Cloud SQL DNS names, capturing the project
+# label (group 1) and region label (group 2).
+_GOOGLE_MANAGED_REGIONAL_DNS_RE = re.compile(
+    r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)\.([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)\.sql(?:-psa|-psc)?(?:-autopush)?\.goog$"
 )
 # Matches Google-managed Cloud SQL DNS suffixes across prod and staging
 # environments (e.g., *.sql.goog, *.sql-psc.goog, *.global.sql-psc.goog,
@@ -114,9 +120,18 @@ def is_authorized_domain_name(
 
 
 def is_temporary_sql_server_global_primary_exception(
-    domain_name: str, database_version: str
+    domain_name: str,
+    database_version: str,
+    dns_names: Sequence[str] = (),
+    dns_name: str = "",
+    is_cas: bool = False,
 ) -> bool:
     """Temporary exception for SQL Server Enterprise Plus PSA globalPrimaryDnsName.
+
+    Scopes the exception to the target instance's project by matching label 3 of
+    the global primary DNS name against label 2 of the instance's own regional
+    Google-managed DNS names. When no regional DNS name is present, returns False
+    for CAS-managed certificates and True for legacy internal-CA certificates.
 
     TODO: Remove this temporary exception once ConnectSettings.dnsNames
     includes globalPrimaryDnsName for SQL Server Enterprise Plus instances in prod.
@@ -126,7 +141,30 @@ def is_temporary_sql_server_global_primary_exception(
     normalized_domain = normalize_dns_name(domain_name)
     if not normalized_domain:
         return False
-    return _SQL_SERVER_GLOBAL_PRIMARY_DNS_RE.fullmatch(normalized_domain) is not None
+    match = _SQL_SERVER_GLOBAL_PRIMARY_DNS_RE.fullmatch(normalized_domain)
+    if match is None:
+        return False
+    project_label = match.group(1)
+
+    has_regional_dns = False
+    for candidate in (*dns_names, dns_name):
+        if not candidate:
+            continue
+        normalized_candidate = normalize_dns_name(candidate)
+        if not normalized_candidate:
+            continue
+        regional_match = _GOOGLE_MANAGED_REGIONAL_DNS_RE.fullmatch(
+            normalized_candidate
+        )
+        if regional_match is None or regional_match.group(2) == "global":
+            continue
+        has_regional_dns = True
+        if regional_match.group(1) == project_label:
+            return True
+
+    if has_regional_dns:
+        return False
+    return not is_cas
 
 
 def _extract_san_dns_names(cert: x509.Certificate) -> list[str]:
@@ -205,6 +243,8 @@ def verify_peer_certificate(
             f"Failed to parse peer certificate: {exc}"
         ) from exc
 
+    is_cas = is_cas_managed_certificate(server_ca_mode)
+
     if conn_name.domain_name:
         warn_cn_fallback = (
             on_cn_fallback if on_cn_fallback is not None else log_cn_fallback_warning
@@ -215,13 +255,15 @@ def verify_peer_certificate(
         temp_sql_server_exception = (
             not authorized
             and is_temporary_sql_server_global_primary_exception(
-                conn_name.domain_name, database_version
+                conn_name.domain_name,
+                database_version,
+                dns_names=dns_names,
+                dns_name=dns_name,
+                is_cas=is_cas,
             )
         )
         if not authorized and not temp_sql_server_exception:
-            if is_cas_managed_certificate(
-                server_ca_mode
-            ) or is_google_managed_cloud_sql_domain(conn_name.domain_name):
+            if is_cas or is_google_managed_cloud_sql_domain(conn_name.domain_name):
                 raise ssl.SSLCertVerificationError(
                     f"Configured domain name {conn_name.domain_name!r} is not listed "
                     f"in the instance metadata for {conn_name.get_connection_string()}"
@@ -236,11 +278,14 @@ def verify_peer_certificate(
 
         if _check_san(cert, conn_name.domain_name):
             return
-        # The temporary SQL Server globalPrimaryDnsName exception bypasses the
-        # Admin API dnsNames list, so it must require a strict SAN match and
-        # never fall back to Subject.CN (which could be satisfied by a rogue
-        # GOOGLE_MANAGED_INTERNAL_CA SQL Server instance after CNAME poisoning).
-        if not temp_sql_server_exception and _check_cn(cert, conn_name) is None:
+        # Skip Subject.CN fallback for CAS-managed certificates and for the
+        # temporary SQL Server globalPrimaryDnsName exception, which requires a
+        # strict SAN match.
+        if (
+            not is_cas
+            and not temp_sql_server_exception
+            and _check_cn(cert, conn_name) is None
+        ):
             warn_cn_fallback(
                 conn_name.domain_name, conn_name.get_connection_string()
             )
@@ -250,17 +295,36 @@ def verify_peer_certificate(
             f"{conn_name.domain_name!r} for {conn_name.get_connection_string()}"
         )
 
-    expected_dns = dns_name or (dns_names[0] if dns_names else "")
-    if expected_dns:
-        if _check_san(cert, expected_dns):
+    candidates: list[str] = []
+    seen: set[str] = set()
+    for raw_dns in (dns_name, *dns_names):
+        if not raw_dns:
+            continue
+        normalized = normalize_dns_name(raw_dns)
+        if normalized and normalized not in seen:
+            seen.add(normalized)
+            candidates.append(raw_dns)
+
+    if candidates:
+        for candidate in candidates:
+            if _check_san(cert, candidate):
+                return
+        if not is_cas and _check_cn(cert, conn_name) is None:
             return
-        if _check_cn(cert, conn_name) is None:
-            return
+        if len(candidates) == 1:
+            raise ssl.SSLCertVerificationError(
+                f"Server certificate does not contain expected name "
+                f"{candidates[0]!r} for {conn_name.get_connection_string()}"
+            )
         raise ssl.SSLCertVerificationError(
-            f"Server certificate does not contain expected name "
-            f"{expected_dns!r} for {conn_name.get_connection_string()}"
+            f"Server certificate does not contain any expected name in "
+            f"{candidates!r} for {conn_name.get_connection_string()}"
         )
 
+    if is_cas:
+        raise ssl.SSLCertVerificationError(
+            f"Instance metadata has no DNS name for {conn_name.get_connection_string()}"
+        )
     cn_err = _check_cn(cert, conn_name)
     if cn_err is not None:
         raise ssl.SSLCertVerificationError(cn_err)

@@ -26,6 +26,7 @@ from google.cloud.sql.connector.exceptions import CloudSQLIPTypeError
 from google.cloud.sql.connector.exceptions import TLSVersionError
 from google.cloud.sql.connector.tls_verify import _CloudSQLSSLContext
 from google.cloud.sql.connector.tls_verify import is_authorized_domain_name
+from google.cloud.sql.connector.tls_verify import is_cas_managed_certificate
 from google.cloud.sql.connector.tls_verify import (
     is_temporary_sql_server_global_primary_exception,
 )
@@ -94,7 +95,11 @@ class ConnectionInfo:
             if is_authorized_domain_name(
                 domain_name, self.dns_names, self.dns_name
             ) or is_temporary_sql_server_global_primary_exception(
-                domain_name, self.database_version
+                domain_name,
+                self.database_version,
+                dns_names=self.dns_names,
+                dns_name=self.dns_name,
+                is_cas=is_cas_managed_certificate(self.server_ca_mode),
             ):
                 return domain_name.removesuffix(".")
             return None
