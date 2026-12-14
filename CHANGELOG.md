@@ -1,5 +1,14 @@
 # Changelog
 
+## [1.24.3](https://github.com/GoogleCloudPlatform/cloud-sql-python-connector/compare/v1.24.2...v1.24.3) (2026-12-14)
+
+
+### Bug Fixes
+
+* **deps:** require google-auth&gt;=2.63.3 ([#1531](https://github.com/GoogleCloudPlatform/cloud-sql-python-connector/issues/1531)) ([c13f500](https://github.com/GoogleCloudPlatform/cloud-sql-python-connector/commit/c13f500e0e0ceffb957d18f3771314c57f8da2ed))
+* **deps:** require pg8000&gt;=1.31.5 for optional pg8000 extra ([#1543](https://github.com/GoogleCloudPlatform/cloud-sql-python-connector/issues/1543)) ([e029b58](https://github.com/GoogleCloudPlatform/cloud-sql-python-connector/commit/e029b58aedf248e99672617459e6ba0d92e8559e))
+* Improve DNS resolution handling ([#1541](https://github.com/GoogleCloudPlatform/cloud-sql-python-connector/issues/1541)) ([ff9880c](https://github.com/GoogleCloudPlatform/cloud-sql-python-connector/commit/ff9880cae9d278811349bd8055afaf2292a2debb))
+
 ## [1.24.2](https://github.com/GoogleCloudPlatform/cloud-sql-python-connector/compare/v1.24.1...v1.24.2) (2026-12-02)
 
 
