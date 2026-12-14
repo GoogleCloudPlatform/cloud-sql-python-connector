@@ -533,9 +533,6 @@ class Connector:
                         "cooldown active", str(conn_name), state.last_err
                     )
 
-                if conn_name.domain_name:
-                    await self._verify_sql_data_domain(conn_name)
-
                 logger.debug(f"['{conn_name}']: Connecting via SQL Data Service tunnel")
                 if enable_iam_auth:
                     engine = DriverMapping[driver.upper()].value
@@ -581,6 +578,9 @@ class Connector:
 
                 def is_fallback_cached(name: str) -> bool:
                     return not state.allowed or name in self._sql_data_fallback_cache
+
+                if conn_name.domain_name and not is_fallback_cached(str(conn_name)):
+                    await self._verify_sql_data_domain(conn_name)
 
                 # Defer cache creation and connect_info call
                 async def get_conn_info():

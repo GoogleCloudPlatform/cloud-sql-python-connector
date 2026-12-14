@@ -2000,6 +2000,81 @@ async def test_Connector_connect_async_sqldata_domain_verification_unauthorized(
             mock_sqldata_client_unauth.connect.assert_not_awaited()
 
 
+@pytest.mark.asyncio
+async def test_Connector_connect_async_sqldata_skips_domain_check_when_fallback_cached(
+    fake_credentials: Credentials,
+    fake_client: CloudSQLClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Test SQL_DATA skips domain verification once direct-IP fallback is cached."""
+    mock_sqldata_client = MagicMock()
+    mock_sock = MagicMock()
+    mock_sqldata_client.close = AsyncMock()
+    mock_sqldata_client._on_close_callbacks = []
+
+    async def fake_connect(**kwargs):
+        name = kwargs["instance_connection_name"]
+        if not kwargs["is_fallback_cached"](name):
+            kwargs["on_fallback"](name)
+        return mock_sock
+
+    mock_sqldata_client.connect = AsyncMock(side_effect=fake_connect)
+
+    authorized_domain = "write.cluster.global.sql-psc.goog"
+    monkeypatch.setattr(fake_client.instance, "dns_names", [authorized_domain + "."])
+
+    with patch(
+        "google.cloud.sql.connector.resolver.DnsResolver.resolve",
+        return_value=ConnectionName(
+            "test-project", "test-region", "test-instance", authorized_domain
+        ),
+    ), patch(
+        "google.cloud.sql.connector.connector.SqlDataClient",
+        return_value=mock_sqldata_client,
+    ), patch.object(
+        fake_client,
+        "get_authoritative_dns_names",
+        wraps=fake_client.get_authoritative_dns_names,
+    ) as spy_get_dns:
+        async with Connector(
+            credentials=fake_credentials,
+            loop=asyncio.get_running_loop(),
+            ip_type=IPTypes.SQL_DATA,
+            resolver=DnsResolver,
+        ) as connector:
+            connector._client = fake_client
+            with patch.object(
+                connector,
+                "_verify_sql_data_domain",
+                wraps=connector._verify_sql_data_domain,
+            ) as spy_verify_domain, patch(
+                "google.cloud.sql.connector.pg8000.connect", return_value=True
+            ):
+                await connector.connect_async(
+                    authorized_domain,
+                    "pg8000",
+                    user="my-user",
+                    password="my-pass",
+                    db="my-db",
+                )
+                assert spy_verify_domain.await_count == 1
+                assert spy_get_dns.await_count == 1
+
+                # Clear DNS metadata cache so the second call relies on fallback caching.
+                connector._sql_data_dns_names_cache.clear()
+
+                await connector.connect_async(
+                    authorized_domain,
+                    "pg8000",
+                    user="my-user",
+                    password="my-pass",
+                    db="my-db",
+                )
+                assert spy_verify_domain.await_count == 1
+    assert spy_get_dns.await_count == 1
+    assert mock_sqldata_client.connect.await_count == 2
+
+
 
 
 def test_Connector_close_handles_exception(fake_credentials: Credentials) -> None:
