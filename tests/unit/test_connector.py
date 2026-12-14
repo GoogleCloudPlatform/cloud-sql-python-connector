@@ -1971,15 +1971,15 @@ async def test_Connector_connect_async_sqldata_domain_verification_unauthorized(
     mock_sqldata_client_unauth.close = AsyncMock()
     mock_sqldata_client_unauth._on_close_callbacks = []
 
-    poisoned_domain = "write.victim.global.sql-psc.goog"
+    unlisted_domain = "write.cluster-b.global.sql-psc.goog"
     monkeypatch.setattr(
-        fake_client.instance, "dns_names", ["rogue.12345.test-region.sql-psc.goog."]
+        fake_client.instance, "dns_names", ["instance-a.12345.test-region.sql-psc.goog."]
     )
 
     with patch(
         "google.cloud.sql.connector.resolver.DnsResolver.resolve",
         return_value=ConnectionName(
-            "test-project", "test-region", "test-instance", poisoned_domain
+            "test-project", "test-region", "test-instance", unlisted_domain
         ),
     ), patch(
         "google.cloud.sql.connector.connector.SqlDataClient",
@@ -1996,7 +1996,7 @@ async def test_Connector_connect_async_sqldata_domain_verification_unauthorized(
                 ssl.SSLCertVerificationError, match="not listed in the instance metadata"
             ):
                 await connector.connect_async(
-                    poisoned_domain,
+                    unlisted_domain,
                     "pg8000",
                     user="my-user",
                     password="my-pass",

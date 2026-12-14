@@ -53,7 +53,7 @@ def _format_user_agent(driver: str | None, custom: str | None) -> str:
 
 
 def _quote_path_segment(value: str, name: str) -> str:
-    """Percent-encode a URL path segment and reject empty or dot-traversal segments."""
+    """Percent-encode a URL path segment and reject empty or dot segments."""
     if not value or value in (".", ".."):
         raise ValueError(f"Invalid {name!r} URL path segment: {value!r}")
     return quote(value, safe="")
@@ -80,9 +80,8 @@ def _collect_authoritative_dns_names(ret_dict: Mapping[str, Any]) -> tuple[str, 
             add_name(entry.get("name"))
     add_name(ret_dict.get("dnsName"))
     for san in ret_dict.get("customSubjectAlternativeNames", []) or []:
-        # Ignore Google-managed Cloud SQL domains in customer-configured custom
-        # SANs so a rogue CUSTOMER_MANAGED_CAS_CA instance cannot claim another
-        # instance's write endpoint or Google-managed DNS name.
+        # Ignore Google-managed Cloud SQL domains in customSubjectAlternativeNames;
+        # only dnsNames and dnsName authorize *.sql*.goog names.
         if isinstance(san, str) and is_google_managed_cloud_sql_domain(san):
             continue
         add_name(san)

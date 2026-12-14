@@ -704,10 +704,10 @@ async def test_get_metadata_filters_google_managed_custom_sans(
         ],
         "customSubjectAlternativeNames": [
             "db.example-customer.com",
-            "write.victim-cluster.global.sql-psc.goog",
-            "victim.12345.my-region.sql.goog.",
+            "write.cluster-b.global.sql-psc.goog",
+            "instance-b.12345.my-region.sql.goog.",
             "PRIMARY.123456789.CLUSTER.GLOBAL.SQL-PSA.GOOG",
-            "victim.12345.my-region.sql-psa-autopush.goog",
+            "instance-b.12345.my-region.sql-psa-autopush.goog",
             "not-a-google-domain.sql.goog.example.com",
         ],
     }
@@ -726,17 +726,17 @@ async def test_get_metadata_filters_google_managed_custom_sans(
 
 
 @pytest.mark.asyncio
-async def test_client_quotes_path_segments_and_rejects_traversal(
+async def test_client_quotes_path_segments_and_rejects_dot_segments(
     fake_credentials: Credentials,
 ) -> None:
-    """Test Admin API client percent-encodes injected path/fragment characters and rejects dot segments."""
+    """Test Admin API client percent-encodes reserved URL characters and rejects dot segments."""
     client = CloudSQLClient(
         sqladmin_api_endpoint="https://sqladmin.googleapis.com",
         quota_project=None,
         credentials=fake_credentials,
     )
-    injected_instance = "victim/restart#frag?foo=bar"
-    encoded_instance = "victim%2Frestart%23frag%3Ffoo%3Dbar"
+    special_instance = "inst/a#b?c=d"
+    encoded_instance = "inst%2Fa%23b%3Fc%3Dd"
     expected_get_url = (
         f"https://sqladmin.googleapis.com/sql/v1beta4/projects/my-project/"
         f"instances/{encoded_instance}/connectSettings"
@@ -759,18 +759,18 @@ async def test_client_quotes_path_segments_and_rejects_traversal(
                 "databaseVersion": "POSTGRES_15",
             },
         )
-        await client._get_metadata("my-project", "us-central1", injected_instance)
+        await client._get_metadata("my-project", "us-central1", special_instance)
 
         mocked.post(expected_post_url, status=404, payload={"error": {"message": "not found"}})
         with pytest.raises(ClientResponseError):
-            await client._get_ephemeral("my-project", injected_instance, "pub-key")
+            await client._get_ephemeral("my-project", special_instance, "pub-key")
 
         mocked.get(
             expected_resolve_url,
             status=200,
             payload={"connectionName": "my-project:us-central1:my-instance"},
         )
-        await client.resolve_connect_settings(injected_instance, "us-central1")
+        await client.resolve_connect_settings(special_instance, "us-central1")
 
     for bad_seg in ("", ".", ".."):
         with pytest.raises(ValueError, match="URL path segment"):

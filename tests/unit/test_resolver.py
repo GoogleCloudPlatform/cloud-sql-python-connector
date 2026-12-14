@@ -87,7 +87,7 @@ flags QR AA RD RA
 ;QUESTION
 db.example.com. IN TXT
 ;ANSWER
-db.example.com. 0 IN TXT "aaa-attacker:us-central1:rogue-instance"
+db.example.com. 0 IN TXT "aaa-project-b:us-central1:instance-b"
 db.example.com. 0 IN TXT "my-project:my-region:my-instance"
 ;AUTHORITY
 ;ADDITIONAL
@@ -419,14 +419,14 @@ async def test_DnsResolver_max_depth_reached() -> None:
 
 async def test_DnsResolver_with_cname_resolving_to_txt_preserves_original_domain() -> None:
     """Test DnsResolver preserves originally configured domain across CNAME -> TXT."""
-    original_domain = "write.victim.global.sql-psc.goog"
-    cname_target = "attacker.evil.example"
+    original_domain = "write.cluster-a.global.sql-psc.goog"
+    cname_target = "other.example.com"
 
     resolver = DnsResolver()
 
     async def mock_resolve_txt(name: str) -> list[str]:
         if name == cname_target:
-            return ["attacker-project:us-central1:rogue-instance"]
+            return ["project-b:us-central1:instance-b"]
         raise DnsResolutionError("No TXT")
 
     async def mock_resolve_cname(name: str) -> str:
@@ -442,7 +442,7 @@ async def test_DnsResolver_with_cname_resolving_to_txt_preserves_original_domain
         result = await resolver.resolve(original_domain)
 
     assert result == ConnectionName(
-        "attacker-project", "us-central1", "rogue-instance", original_domain
+        "project-b", "us-central1", "instance-b", original_domain
     )
 
 

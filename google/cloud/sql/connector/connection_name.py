@@ -18,8 +18,7 @@ import re
 # Instance connection name is the format <PROJECT>:<REGION>:<INSTANCE_NAME>
 # Additionally, we have to support legacy "domain-scoped" projects
 # (e.g. "google.com:PROJECT"). Anchored and restricted to valid identifier
-# characters to prevent Admin API URL path/query/fragment injection from
-# untrusted DNS TXT records.
+# characters, rejecting whitespace, URL delimiters, and dot segments.
 CONN_NAME_REGEX = re.compile(
     r"^((?:[a-zA-Z0-9-]+(?:\.[a-zA-Z0-9-]+)*:)?([a-zA-Z0-9_-]+)):([a-zA-Z0-9_-]+):([a-zA-Z0-9_-]+)$"
 )

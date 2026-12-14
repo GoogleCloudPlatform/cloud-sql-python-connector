@@ -186,7 +186,7 @@ def test_helper_functions() -> None:
     assert is_authorized_domain_name("abc.sql.goog", (), dns_name="abc.sql.goog.")
     assert not is_authorized_domain_name(".", ("abc.sql.goog",))
     assert not is_authorized_domain_name("abc.sql.goog..", ("abc.sql.goog",))
-    assert not is_authorized_domain_name("evil.example.com", ("abc.sql.goog",))
+    assert not is_authorized_domain_name("other.example.com", ("abc.sql.goog",))
 
     assert is_temporary_sql_server_global_primary_exception(
         "primary.123456789.3dsahufqb8jg4.global.sql-psa.goog",
@@ -235,7 +235,7 @@ def test_helper_functions() -> None:
         "SQLSERVER_2022_ENTERPRISE",
     )
     assert not is_temporary_sql_server_global_primary_exception(
-        "evil.primary.123456789.3dsahufqb8jg4.global.sql-psa.goog",
+        "extra.primary.123456789.3dsahufqb8jg4.global.sql-psa.goog",
         "SQLSERVER_2022_ENTERPRISE",
     )
 
@@ -278,47 +278,47 @@ def test_helper_functions() -> None:
         (
             "unauthorized domain rejected on GOOGLE_MANAGED_CAS_CA even if peer cert SAN matches",
             ConnectionName(
-                "proj", "us-central1", "victim", "attacker.us-central1.sql.goog"
+                "proj", "us-central1", "instance-a", "instance-b.us-central1.sql.goog"
             ),
             "GOOGLE_MANAGED_CAS_CA",
-            "victim.us-central1.sql.goog",
-            ("victim.us-central1.sql.goog",),
-            ["attacker.us-central1.sql.goog."],
+            "instance-a.us-central1.sql.goog",
+            ("instance-a.us-central1.sql.goog",),
+            ["instance-b.us-central1.sql.goog."],
             None,
             False,
         ),
         (
             "unauthorized domain rejected on CUSTOMER_MANAGED_CAS_CA even if peer cert SAN matches",
             ConnectionName(
-                "proj", "us-central1", "victim", "attacker.example-customer.com"
+                "proj", "us-central1", "instance-a", "other.example.com"
             ),
             "CUSTOMER_MANAGED_CAS_CA",
-            "victim.us-central1.sql.goog",
-            ("victim.us-central1.sql.goog", "victim.example-customer.com"),
-            ["attacker.example-customer.com"],
+            "instance-a.us-central1.sql.goog",
+            ("instance-a.us-central1.sql.goog", "instance-a.example.com"),
+            ["other.example.com"],
             None,
             False,
         ),
         (
             "unauthorized domain rejected on CAS even if peer cert has matching CN (fail closed)",
             ConnectionName(
-                "proj", "us-central1", "victim", "unlisted.example-customer.com"
+                "proj", "us-central1", "instance-a", "unlisted.example.com"
             ),
             "CUSTOMER_MANAGED_CAS_CA",
-            "victim.us-central1.sql.goog",
-            ("victim.us-central1.sql.goog",),
-            ["unlisted.example-customer.com"],
-            ["proj:victim"],
+            "instance-a.us-central1.sql.goog",
+            ("instance-a.us-central1.sql.goog",),
+            ["unlisted.example.com"],
+            ["proj:instance-a"],
             False,
         ),
         (
             "unauthorized domain rejected on unknown future CAS mode",
-            ConnectionName("proj", "us-central1", "victim", "unlisted.example.com"),
+            ConnectionName("proj", "us-central1", "instance-a", "unlisted.example.com"),
             "FUTURE_SHARED_CA_MODE",
-            "victim.us-central1.sql.goog",
-            ("victim.us-central1.sql.goog",),
+            "instance-a.us-central1.sql.goog",
+            ("instance-a.us-central1.sql.goog",),
             ["unlisted.example.com"],
-            ["proj:victim"],
+            ["proj:instance-a"],
             False,
         ),
         (
@@ -395,11 +395,11 @@ def test_helper_functions() -> None:
         ),
         (
             "ICN mode rejects mismatched SAN on CAS cert without CN",
-            ConnectionName("proj", "us-central1", "victim"),
+            ConnectionName("proj", "us-central1", "instance-a"),
             "GOOGLE_MANAGED_CAS_CA",
-            "victim.us-central1.sql.goog",
-            ("victim.us-central1.sql.goog",),
-            ["attacker.us-central1.sql.goog."],
+            "instance-a.us-central1.sql.goog",
+            ("instance-a.us-central1.sql.goog",),
+            ["instance-b.us-central1.sql.goog."],
             None,
             False,
         ),
@@ -430,7 +430,7 @@ def test_helper_functions() -> None:
             "",
             (),
             None,
-            ["proj:inst", "evil:inst"],
+            ["proj:inst", "project-b:inst"],
             False,
         ),
         (
@@ -874,27 +874,27 @@ def test_verify_peer_certificate_sqlserver_temporary_exception(
 
 
 def test_unauthorized_google_managed_domain_rejected_on_internal_ca_despite_cn() -> None:
-    """CNAME poisoning to a rogue GOOGLE_MANAGED_INTERNAL_CA instance must fail closed."""
+    """Unauthorized Google-managed domain on GOOGLE_MANAGED_INTERNAL_CA fails closed."""
     ca_cert, ca_key, _ = _build_ca()
     _, der, _, _ = _issue_server_cert(
         ca_cert,
         ca_key,
-        cns=["attacker-proj:rogue-inst"],
-        sans=["rogue.99999.us-central1.sql.goog"],
+        cns=["project-b:instance-b"],
+        sans=["instance-b.99999.us-central1.sql.goog"],
     )
     conn_name = ConnectionName(
-        "attacker-proj",
+        "project-b",
         "us-central1",
-        "rogue-inst",
-        "write.victim-cluster.global.sql-psc.goog",
+        "instance-b",
+        "write.cluster-a.global.sql-psc.goog",
     )
     with pytest.raises(ssl.SSLCertVerificationError, match="not listed"):
         verify_peer_certificate(
             der,
             conn_name=conn_name,
             server_ca_mode="GOOGLE_MANAGED_INTERNAL_CA",
-            dns_name="rogue.99999.us-central1.sql.goog",
-            dns_names=("rogue.99999.us-central1.sql.goog",),
+            dns_name="instance-b.99999.us-central1.sql.goog",
+            dns_names=("instance-b.99999.us-central1.sql.goog",),
         )
 
 
@@ -904,27 +904,27 @@ def test_unauthorized_google_managed_regional_dns_rejected_on_unspecified_ca() -
     _, der, _, _ = _issue_server_cert(
         ca_cert,
         ca_key,
-        cns=["attacker-proj:rogue-inst"],
-        sans=["rogue.99999.us-central1.sql.goog"],
+        cns=["project-b:instance-b"],
+        sans=["instance-b.99999.us-central1.sql.goog"],
     )
     conn_name = ConnectionName(
-        "attacker-proj",
+        "project-b",
         "us-central1",
-        "rogue-inst",
-        "victim.12345.us-central1.sql-psa.goog.",
+        "instance-b",
+        "instance-a.12345.us-central1.sql-psa.goog.",
     )
     with pytest.raises(ssl.SSLCertVerificationError, match="not listed"):
         verify_peer_certificate(
             der,
             conn_name=conn_name,
             server_ca_mode="CA_MODE_UNSPECIFIED",
-            dns_name="rogue.99999.us-central1.sql.goog",
-            dns_names=("rogue.99999.us-central1.sql.goog",),
+            dns_name="instance-b.99999.us-central1.sql.goog",
+            dns_names=("instance-b.99999.us-central1.sql.goog",),
         )
 
 
 def test_authorized_google_managed_psa_dns_on_internal_ca_falls_back_to_cn() -> None:
-    """Legitimate GOOGLE_MANAGED_INTERNAL_CA instance with authorized psaDnsName may fall back to CN."""
+    """GOOGLE_MANAGED_INTERNAL_CA instance with authorized psaDnsName may fall back to CN."""
     ca_cert, ca_key, _ = _build_ca()
     _, der, _, _ = _issue_server_cert(
         ca_cert,
@@ -953,13 +953,13 @@ def test_sql_server_temp_exception_on_internal_ca_rejects_cn_fallback() -> None:
     _, der, _, _ = _issue_server_cert(
         ca_cert,
         ca_key,
-        cns=["attacker-proj:rogue-sqlserver"],
+        cns=["project-b:instance-b"],
         sans=[],
     )
     conn_name = ConnectionName(
-        "attacker-proj",
+        "project-b",
         "us-central1",
-        "rogue-sqlserver",
+        "instance-b",
         "primary.123456789.3dsahufqb8jg4.global.sql-psa.goog",
     )
     with pytest.raises(ssl.SSLCertVerificationError, match="expected name"):
@@ -974,17 +974,17 @@ def test_sql_server_temp_exception_on_internal_ca_rejects_cn_fallback() -> None:
 
 
 @pytest.mark.asyncio
-async def test_tls_handshake_asyncpg_and_sync_trailing_dot_and_shared_cas_attack() -> None:
+async def test_tls_handshake_asyncpg_and_sync_trailing_dot_and_shared_cas() -> None:
     """End-to-end TLS 1.3 mTLS tests verifying:
     1. Trailing-dot SAN succeeds over both asyncpg (wrap_bio/SSLObject) and sync wrap_socket.
-    2. Shared-CAS cross-instance impersonation fails during handshake with 0 app bytes sent.
+    2. Shared-CAS mismatched instance fails during handshake with 0 app bytes sent.
     """
     ca_cert, ca_key, ca_pem = _build_ca()
-    # Rogue/attacker server signed by the SAME shared CAS CA, carrying attacker's SAN with trailing dot
-    _, _, attacker_cert_pem, attacker_key_pem = _issue_server_cert(
-        ca_cert, ca_key, sans=["attacker.us-central1.sql.goog."]
+    # Server for instance-b signed by the same shared CAS CA, carrying a trailing-dot SAN.
+    _, _, server_cert_pem, server_key_pem = _issue_server_cert(
+        ca_cert, ca_key, sans=["instance-b.us-central1.sql.goog."]
     )
-    server_ctx = await _make_server_ctx(ca_pem, attacker_cert_pem, attacker_key_pem)
+    server_ctx = await _make_server_ctx(ca_pem, server_cert_pem, server_key_pem)
 
     received_app_bytes: list[bytes] = []
 
@@ -1007,13 +1007,12 @@ async def test_tls_handshake_asyncpg_and_sync_trailing_dot_and_shared_cas_attack
     exp = datetime.datetime.now(datetime.UTC) + datetime.timedelta(hours=1)
 
     try:
-        # 1. Shared CAS impersonation via asyncpg direct_tls=True:
-        # Client configured domain attacker.us-central1.sql.goog resolved to victim instance
-        # whose authoritative metadata only contains victim.us-central1.sql.goog.
-        # Server presents a valid cert from the SAME shared CA with SAN=attacker.us-central1.sql.goog.
-        victim_info = ConnectionInfo(
+        # 1. Shared-CAS unlisted domain via asyncpg direct_tls=True:
+        # Configured domain instance-b.us-central1.sql.goog resolved to instance-a,
+        # whose metadata only lists instance-a.us-central1.sql.goog.
+        instance_a_info = ConnectionInfo(
             ConnectionName(
-                "proj", "us-central1", "victim", "attacker.us-central1.sql.goog"
+                "proj", "us-central1", "instance-a", "instance-b.us-central1.sql.goog"
             ),
             client_cert,
             ca_pem,
@@ -1022,43 +1021,43 @@ async def test_tls_handshake_asyncpg_and_sync_trailing_dot_and_shared_cas_attack
             "POSTGRES_15",
             exp,
             server_ca_mode="GOOGLE_MANAGED_CAS_CA",
-            dns_name="victim.us-central1.sql.goog",
-            dns_names=("victim.us-central1.sql.goog",),
+            dns_name="instance-a.us-central1.sql.goog",
+            dns_names=("instance-a.us-central1.sql.goog",),
         )
-        victim_ctx = await victim_info.create_ssl_context()
+        instance_a_ctx = await instance_a_info.create_ssl_context()
 
         with pytest.raises(ssl.SSLCertVerificationError, match="not listed"):
             await asyncpg.connect(
-                user="secret_user",
-                password="secret_password",
-                database="secret_db",
+                user="test_user",
+                password="test_password",
+                database="test_db",
                 host="127.0.0.1",
                 port=port,
-                ssl=victim_ctx,
+                ssl=instance_a_ctx,
                 direct_tls=True,
             )
         await asyncio.sleep(0.1)
         assert received_app_bytes == [], (
-            "Rogue server must receive 0 application bytes on rejected handshake"
+            "Server must receive 0 application bytes on rejected handshake"
         )
 
-        # 2. Shared CAS impersonation via sync wrap_socket (pymysql/pg8000/pytds/psycopg path)
+        # 2. Shared-CAS unlisted domain via sync wrap_socket (pymysql/pg8000/pytds/psycopg path).
         def run_sync_dial(ctx: ssl.SSLContext) -> None:
             raw = socket.create_connection(("127.0.0.1", port), timeout=5)
             try:
                 with ctx.wrap_socket(raw, server_hostname=None) as ts:
-                    ts.sendall(b"sync-payload")
+                    ts.sendall(b"sync-data")
             finally:
                 raw.close()
 
         with pytest.raises(ssl.SSLCertVerificationError, match="not listed"):
-            await asyncio.to_thread(run_sync_dial, victim_ctx)
+            await asyncio.to_thread(run_sync_dial, instance_a_ctx)
         await asyncio.sleep(0.1)
         assert received_app_bytes == []
 
-        # 3. ICN mode mismatch (victim dialing by ICN reaches attacker under shared CA)
-        victim_icn_info = ConnectionInfo(
-            ConnectionName("proj", "us-central1", "victim"),
+        # 3. ICN mode mismatch (instance-a connecting to instance-b under shared CA).
+        instance_a_icn_info = ConnectionInfo(
+            ConnectionName("proj", "us-central1", "instance-a"),
             client_cert,
             ca_pem,
             priv_pem,
@@ -1066,28 +1065,28 @@ async def test_tls_handshake_asyncpg_and_sync_trailing_dot_and_shared_cas_attack
             "POSTGRES_15",
             exp,
             server_ca_mode="GOOGLE_MANAGED_CAS_CA",
-            dns_name="victim.us-central1.sql.goog",
-            dns_names=("victim.us-central1.sql.goog",),
+            dns_name="instance-a.us-central1.sql.goog",
+            dns_names=("instance-a.us-central1.sql.goog",),
         )
-        victim_icn_ctx = await victim_icn_info.create_ssl_context()
+        instance_a_icn_ctx = await instance_a_icn_info.create_ssl_context()
 
         with pytest.raises(ssl.SSLCertVerificationError, match="expected name"):
             await asyncpg.connect(
-                user="secret_user",
-                password="secret_password",
-                database="secret_db",
+                user="test_user",
+                password="test_password",
+                database="test_db",
                 host="127.0.0.1",
                 port=port,
-                ssl=victim_icn_ctx,
+                ssl=instance_a_icn_ctx,
                 direct_tls=True,
             )
         await asyncio.sleep(0.1)
         assert received_app_bytes == []
 
-        # 4. Authorized dotless domain matching trailing-dot SAN succeeds over asyncpg & sync!
-        legit_info = ConnectionInfo(
+        # 4. Authorized dotless domain matching trailing-dot SAN succeeds over asyncpg and sync.
+        instance_b_info = ConnectionInfo(
             ConnectionName(
-                "proj", "us-central1", "attacker", "attacker.us-central1.sql.goog"
+                "proj", "us-central1", "instance-b", "instance-b.us-central1.sql.goog"
             ),
             client_cert,
             ca_pem,
@@ -1096,31 +1095,31 @@ async def test_tls_handshake_asyncpg_and_sync_trailing_dot_and_shared_cas_attack
             "POSTGRES_15",
             exp,
             server_ca_mode="GOOGLE_MANAGED_CAS_CA",
-            dns_name="attacker.us-central1.sql.goog",
-            dns_names=("attacker.us-central1.sql.goog",),
+            dns_name="instance-b.us-central1.sql.goog",
+            dns_names=("instance-b.us-central1.sql.goog",),
         )
-        legit_ctx = await legit_info.create_ssl_context()
+        instance_b_ctx = await instance_b_info.create_ssl_context()
 
-        # Sync wrap_socket succeeds and delivers payload
-        await asyncio.to_thread(run_sync_dial, legit_ctx)
+        # Sync wrap_socket succeeds and delivers data.
+        await asyncio.to_thread(run_sync_dial, instance_b_ctx)
         await asyncio.sleep(0.1)
-        assert b"sync-payload" in b"".join(received_app_bytes)
+        assert b"sync-data" in b"".join(received_app_bytes)
 
-        # asyncpg passes TLS handshake (fails only because mock server closes instead of speaking Postgres)
+        # asyncpg passes TLS handshake (fails only because mock server closes instead of speaking Postgres).
         received_app_bytes.clear()
         with pytest.raises(asyncpg.exceptions.ConnectionDoesNotExistError):
             await asyncpg.connect(
-                user="legit_user",
+                user="test_user",
                 password="pw",
                 database="mydb",
                 host="127.0.0.1",
                 port=port,
-                ssl=legit_ctx,
+                ssl=instance_b_ctx,
                 direct_tls=True,
             )
         await asyncio.sleep(0.1)
         assert len(received_app_bytes) == 1
-        assert b"legit_user" in received_app_bytes[0]
+        assert b"test_user" in received_app_bytes[0]
     finally:
         server.close()
         await server.wait_closed()
@@ -1217,7 +1216,7 @@ async def test_tls_handshake_asyncpg_and_sync_trailing_dot_and_shared_cas_attack
         (
             "unauthorized google-managed domain rejected on internal CA does not warn",
             ConnectionName(
-                "proj", "us-central1", "inst", "victim.12345.us-central1.sql-psa.goog"
+                "proj", "us-central1", "inst", "instance-b.12345.us-central1.sql-psa.goog"
             ),
             "GOOGLE_MANAGED_INTERNAL_CA",
             "abc.us-central1.sql.goog",
