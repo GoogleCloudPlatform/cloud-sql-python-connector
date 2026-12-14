@@ -670,7 +670,7 @@ def _run_opt_out_subprocess_handshake(
             "async def main(path: str) -> None:\n"
             "    data = json.load(open(path, encoding='utf-8'))\n"
             "    info = ConnectionInfo(\n"
-            "        ConnectionName('p', 'r', 'i'),\n"
+            "        ConnectionName('test-project', 'test-region', 'test-instance'),\n"
             "        data['client_cert'],\n"
             "        data['server_ca_cert'],\n"
             "        data['private_key'].encode('utf-8'),\n"

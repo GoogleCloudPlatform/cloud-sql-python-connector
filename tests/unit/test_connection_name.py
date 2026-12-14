@@ -75,6 +75,27 @@ def test_parse_connection_name_bad_conn_name() -> None:
 
 
 @pytest.mark.parametrize(
+    "invalid_name",
+    [
+        "project:region:inst/a#",
+        "project:region:../../project-b/instances/instance-b#",
+        "project/a:region:instance",
+        "..:project:region:instance",
+        "project:region:instance?foo=bar",
+        "project:region:instance%2fa",
+        "prefix project:region:instance suffix",
+        "google.com:project:region:instance:extra",
+    ],
+)
+def test_parse_connection_name_rejects_invalid_characters(invalid_name: str) -> None:
+    """
+    Tests that _parse_connection_name rejects disallowed path, query, fragment, and delimiter characters.
+    """
+    with pytest.raises(ValueError):
+        _parse_connection_name(invalid_name)
+
+
+@pytest.mark.parametrize(
     "connection_name, domain_name, expected",
     [
         (

@@ -486,6 +486,7 @@ class SqlDataClient:
         on_resource_exhausted: Callable[[Exception], None] | None = None,
         on_success: Callable[[], None] | None = None,
         connect_timeout: float = 30.0,
+        on_cn_fallback: Callable[[str, str], None] | None = None,
     ) -> socket.socket:
         """Connects via synchronous gRPC and returns a SqlDataSocket or direct TLS fallback socket."""
         use_fallback = is_fallback_cached(instance_connection_name)
@@ -503,7 +504,13 @@ class SqlDataClient:
                 raise ValueError(
                     "Cannot fallback to direct connection: no IP address available."
                 )
-            ssl_context = await conn_info.create_ssl_context(enable_iam_auth)
+            ssl_context = (
+                await conn_info.create_ssl_context(
+                    enable_iam_auth, on_cn_fallback=on_cn_fallback
+                )
+                if on_cn_fallback is not None
+                else await conn_info.create_ssl_context(enable_iam_auth)
+            )
 
             def create_direct_sock() -> socket.socket:
                 last_ex: Exception | None = None
@@ -513,9 +520,16 @@ class SqlDataClient:
                         raw_sock = socket.create_connection(
                             (target_ip, SERVER_PROXY_PORT), timeout=connect_timeout
                         )
-                        ssl_sock = ssl_context.wrap_socket(
-                            raw_sock, server_hostname=target_ip
-                        )
+                        try:
+                            ssl_sock = ssl_context.wrap_socket(
+                                raw_sock,
+                                server_hostname=conn_info.tls_server_hostname(
+                                    target_ip
+                                ),
+                            )
+                        except Exception:
+                            raw_sock.close()
+                            raise
                         ssl_sock.settimeout(None)
                         return ssl_sock
                     except Exception as e:  # noqa: BLE001

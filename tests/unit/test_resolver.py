@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from types import SimpleNamespace
 from unittest.mock import AsyncMock
 from unittest.mock import patch
 
@@ -22,6 +23,7 @@ import dns.resolver
 import pytest
 
 from google.cloud.sql.connector.connection_name import ConnectionName
+from google.cloud.sql.connector.exceptions import DnsLoopError
 from google.cloud.sql.connector.exceptions import DnsResolutionError
 from google.cloud.sql.connector.resolver import DefaultResolver
 from google.cloud.sql.connector.resolver import DnsResolver
@@ -54,7 +56,7 @@ flags QR AA RD RA
 ;QUESTION
 db.example.com. IN TXT
 ;ANSWER
-db.example.com. 0 IN TXT "test-project:test-region:test-instance"
+db.example.com. 0 IN TXT "v=spf1 include:_spf.google.com ~all"
 db.example.com. 0 IN TXT "my-project:my-region:my-instance"
 ;AUTHORITY
 ;ADDITIONAL
@@ -62,11 +64,8 @@ db.example.com. 0 IN TXT "my-project:my-region:my-instance"
 
 
 async def test_DnsResolver_with_dns_name() -> None:
-    """Test DnsResolver resolves TXT record into proper instance connection name.
-
-    Should sort valid TXT records alphabetically and take first one.
-    """
-    # Patch DNS resolution with valid TXT records
+    """Test DnsResolver resolves single valid TXT record while ignoring non-ICN TXT records."""
+    # Patch DNS resolution with a non-ICN TXT record and one valid TXT record
     with patch("dns.asyncresolver.Resolver.resolve") as mock_connect:
         answer = dns.resolver.Answer(
             "db.example.com",
@@ -77,7 +76,69 @@ async def test_DnsResolver_with_dns_name() -> None:
         mock_connect.return_value = answer
         resolver = DnsResolver()
         resolver.port = 5053
-        # Resolution should return first value sorted alphabetically
+        result = await resolver.resolve("db.example.com")
+        assert result == conn_name_with_domain
+
+
+query_text_multiple_valid = """id 1234
+opcode QUERY
+rcode NOERROR
+flags QR AA RD RA
+;QUESTION
+db.example.com. IN TXT
+;ANSWER
+db.example.com. 0 IN TXT "aaa-project-b:us-central1:instance-b"
+db.example.com. 0 IN TXT "my-project:my-region:my-instance"
+;AUTHORITY
+;ADDITIONAL
+"""
+
+
+async def test_DnsResolver_rejects_multiple_valid_txt_records() -> None:
+    """Test DnsResolver fails closed when multiple distinct valid ICNs appear in TXT."""
+    with patch("dns.asyncresolver.Resolver.resolve") as mock_connect:
+        answer = dns.resolver.Answer(
+            "db.example.com",
+            dns.rdatatype.TXT,
+            dns.rdataclass.IN,
+            dns.message.from_text(query_text_multiple_valid),
+        )
+        mock_connect.return_value = answer
+        resolver = DnsResolver()
+        resolver.port = 5053
+        with pytest.raises(
+            DnsResolutionError,
+            match="Multiple valid Cloud SQL instance connection names",
+        ):
+            await resolver.resolve("db.example.com")
+
+
+query_text_multi_string_and_dup = """id 1234
+opcode QUERY
+rcode NOERROR
+flags QR AA RD RA
+;QUESTION
+db.example.com. IN TXT
+;ANSWER
+db.example.com. 0 IN TXT "my-project:" "my-region:my-instance"
+db.example.com. 0 IN TXT "my-project:my-region:my-instance"
+;AUTHORITY
+;ADDITIONAL
+"""
+
+
+async def test_DnsResolver_joins_multi_string_txt_and_deduplicates() -> None:
+    """Test DnsResolver concatenates RFC 1035 multi-string TXT chunks and deduplicates."""
+    with patch("dns.asyncresolver.Resolver.resolve") as mock_connect:
+        answer = dns.resolver.Answer(
+            "db.example.com",
+            dns.rdatatype.TXT,
+            dns.rdataclass.IN,
+            dns.message.from_text(query_text_multi_string_and_dup),
+        )
+        mock_connect.return_value = answer
+        resolver = DnsResolver()
+        resolver.port = 5053
         result = await resolver.resolve("db.example.com")
         assert result == conn_name_with_domain
 
@@ -354,3 +415,116 @@ async def test_DnsResolver_max_depth_reached() -> None:
         with pytest.raises(DnsResolutionError) as exc_info:
             await resolver.resolve(dns_name)
         assert "max resolution depth reached" in str(exc_info.value)
+
+
+async def test_DnsResolver_with_cname_resolving_to_txt_preserves_original_domain() -> None:
+    """Test DnsResolver preserves originally configured domain across CNAME -> TXT."""
+    original_domain = "write.cluster-a.global.sql-psc.goog"
+    cname_target = "other.example.com"
+
+    resolver = DnsResolver()
+
+    async def mock_resolve_txt(name: str) -> list[str]:
+        if name == cname_target:
+            return ["project-b:us-central1:instance-b"]
+        raise DnsResolutionError("No TXT")
+
+    async def mock_resolve_cname(name: str) -> str:
+        if name == original_domain:
+            return cname_target
+        raise DnsResolutionError("No CNAME")
+
+    with patch.object(
+        resolver, "resolve_txt", AsyncMock(side_effect=mock_resolve_txt)
+    ), patch.object(
+        resolver, "resolve_cname", AsyncMock(side_effect=mock_resolve_cname)
+    ):
+        result = await resolver.resolve(original_domain)
+
+    assert result == ConnectionName(
+        "project-b", "us-central1", "instance-b", original_domain
+    )
+
+
+async def test_DnsResolver_tolerates_non_utf8_txt_record() -> None:
+    """Test DnsResolver ignores non-UTF-8 TXT records when a valid record is present."""
+    records = [
+        SimpleNamespace(strings=(b"\xff\xfenon-utf8",)),
+        SimpleNamespace(strings=(b"my-project:my-region:\xff\xfe",)),
+        SimpleNamespace(strings=(b"my-project:my-region:my-instance",)),
+    ]
+    resolver = DnsResolver()
+    with patch.object(
+        resolver, "resolve_cname", AsyncMock(side_effect=DnsResolutionError("No CNAME"))
+    ), patch("dns.asyncresolver.Resolver.resolve", AsyncMock(return_value=records)):
+        result = await resolver.resolve("db.example.com")
+
+    assert result == conn_name_with_domain
+
+    with (
+        patch.object(
+            resolver,
+            "resolve_cname",
+            AsyncMock(side_effect=DnsResolutionError("No CNAME")),
+        ),
+        patch(
+            "dns.asyncresolver.Resolver.resolve",
+            AsyncMock(
+                return_value=[SimpleNamespace(strings=(b"my-project:my-region:\xff",))]
+            ),
+        ),
+        pytest.raises(DnsResolutionError, match="Unable to parse TXT record"),
+    ):
+        await resolver.resolve("db.example.com")
+
+
+async def test_DnsResolver_with_mixed_case_cname_chain() -> None:
+    """Test DnsResolver lowercases chained mixed-case CNAME targets and preserves dns."""
+    original_domain = "db.example.com"
+    resolver = DnsResolver()
+
+    async def mock_resolve_cname(name: str) -> str:
+        if name == "db.example.com":
+            return "Alias1.Example.COM"
+        if name == "alias1.example.com":
+            return "Target.Example.ORG"
+        raise DnsResolutionError("No CNAME")
+
+    async def mock_resolve_txt(name: str) -> list[str]:
+        if name == "target.example.org":
+            return ["my-project:my-region:my-instance"]
+        raise DnsResolutionError("No TXT")
+
+    with patch.object(
+        resolver, "resolve_cname", AsyncMock(side_effect=mock_resolve_cname)
+    ), patch.object(
+        resolver, "resolve_txt", AsyncMock(side_effect=mock_resolve_txt)
+    ):
+        result = await resolver.resolve(original_domain)
+
+    assert result == ConnectionName(
+        "my-project", "my-region", "my-instance", original_domain
+    )
+
+
+async def test_DnsResolver_mixed_case_cname_loop_throws_error() -> None:
+    """Test DnsResolver detects CNAME loops case-insensitively."""
+    dns_name = "name1.example.com"
+    resolver = DnsResolver()
+    cname_mock = AsyncMock(
+        side_effect=lambda name: (
+            "Name2.Example.COM" if name == "name1.example.com" else "NAME1.EXAMPLE.COM"
+        )
+    )
+
+    with (
+        patch.object(resolver, "resolve_cname", cname_mock),
+        patch.object(
+            resolver, "resolve_txt", AsyncMock(side_effect=DnsResolutionError("No TXT"))
+        ),
+        pytest.raises(DnsLoopError) as exc_info,
+    ):
+        await resolver.resolve(dns_name)
+    assert "CNAME loop detected" in str(exc_info.value)
+    assert "max resolution depth" not in str(exc_info.value)
+    assert cname_mock.await_count == 2
