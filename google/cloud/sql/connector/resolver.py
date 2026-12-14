@@ -67,7 +67,7 @@ class DnsResolver(dns.asyncresolver.Resolver):
 
     async def resolve(self, dns: str) -> ConnectionName:  # type: ignore
         current = dns
-        visited = {current}
+        visited = {current.lower()}
 
         # Max 10 iterations to prevent infinite CNAME loops
         for _ in range(10):
@@ -108,7 +108,7 @@ class DnsResolver(dns.asyncresolver.Resolver):
 
             cname_found = False
             try:
-                cname = await self.resolve_cname(current)
+                cname = (await self.resolve_cname(current)).lower()
                 cname_found = True
             except DnsResolutionError:
                 pass
@@ -176,7 +176,7 @@ class DnsResolver(dns.asyncresolver.Resolver):
             answers = await super().resolve(dns, "TXT", raise_on_no_answer=True)
             return [
                 (
-                    b"".join(record.strings).decode("utf-8")
+                    b"".join(record.strings).decode("utf-8", errors="replace")
                     if hasattr(record, "strings")
                     else record.to_text().strip('"')
                 )

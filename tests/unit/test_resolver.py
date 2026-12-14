@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from types import SimpleNamespace
 from unittest.mock import AsyncMock
 from unittest.mock import patch
 
@@ -22,6 +23,7 @@ import dns.resolver
 import pytest
 
 from google.cloud.sql.connector.connection_name import ConnectionName
+from google.cloud.sql.connector.exceptions import DnsLoopError
 from google.cloud.sql.connector.exceptions import DnsResolutionError
 from google.cloud.sql.connector.resolver import DefaultResolver
 from google.cloud.sql.connector.resolver import DnsResolver
@@ -442,3 +444,87 @@ async def test_DnsResolver_with_cname_resolving_to_txt_preserves_original_domain
     assert result == ConnectionName(
         "attacker-project", "us-central1", "rogue-instance", original_domain
     )
+
+
+async def test_DnsResolver_tolerates_non_utf8_txt_record() -> None:
+    """Test DnsResolver ignores non-UTF-8 TXT records when a valid record is present."""
+    records = [
+        SimpleNamespace(strings=(b"\xff\xfenon-utf8",)),
+        SimpleNamespace(strings=(b"my-project:my-region:\xff\xfe",)),
+        SimpleNamespace(strings=(b"my-project:my-region:my-instance",)),
+    ]
+    resolver = DnsResolver()
+    with patch.object(
+        resolver, "resolve_cname", AsyncMock(side_effect=DnsResolutionError("No CNAME"))
+    ), patch("dns.asyncresolver.Resolver.resolve", AsyncMock(return_value=records)):
+        result = await resolver.resolve("db.example.com")
+
+    assert result == conn_name_with_domain
+
+    with (
+        patch.object(
+            resolver,
+            "resolve_cname",
+            AsyncMock(side_effect=DnsResolutionError("No CNAME")),
+        ),
+        patch(
+            "dns.asyncresolver.Resolver.resolve",
+            AsyncMock(
+                return_value=[SimpleNamespace(strings=(b"my-project:my-region:\xff",))]
+            ),
+        ),
+        pytest.raises(DnsResolutionError, match="Unable to parse TXT record"),
+    ):
+        await resolver.resolve("db.example.com")
+
+
+async def test_DnsResolver_with_mixed_case_cname_chain() -> None:
+    """Test DnsResolver lowercases chained mixed-case CNAME targets and preserves dns."""
+    original_domain = "db.example.com"
+    resolver = DnsResolver()
+
+    async def mock_resolve_cname(name: str) -> str:
+        if name == "db.example.com":
+            return "Alias1.Example.COM"
+        if name == "alias1.example.com":
+            return "Target.Example.ORG"
+        raise DnsResolutionError("No CNAME")
+
+    async def mock_resolve_txt(name: str) -> list[str]:
+        if name == "target.example.org":
+            return ["my-project:my-region:my-instance"]
+        raise DnsResolutionError("No TXT")
+
+    with patch.object(
+        resolver, "resolve_cname", AsyncMock(side_effect=mock_resolve_cname)
+    ), patch.object(
+        resolver, "resolve_txt", AsyncMock(side_effect=mock_resolve_txt)
+    ):
+        result = await resolver.resolve(original_domain)
+
+    assert result == ConnectionName(
+        "my-project", "my-region", "my-instance", original_domain
+    )
+
+
+async def test_DnsResolver_mixed_case_cname_loop_throws_error() -> None:
+    """Test DnsResolver detects CNAME loops case-insensitively."""
+    dns_name = "name1.example.com"
+    resolver = DnsResolver()
+    cname_mock = AsyncMock(
+        side_effect=lambda name: (
+            "Name2.Example.COM" if name == "name1.example.com" else "NAME1.EXAMPLE.COM"
+        )
+    )
+
+    with (
+        patch.object(resolver, "resolve_cname", cname_mock),
+        patch.object(
+            resolver, "resolve_txt", AsyncMock(side_effect=DnsResolutionError("No TXT"))
+        ),
+        pytest.raises(DnsLoopError) as exc_info,
+    ):
+        await resolver.resolve(dns_name)
+    assert "CNAME loop detected" in str(exc_info.value)
+    assert "max resolution depth" not in str(exc_info.value)
+    assert cname_mock.await_count == 2
