@@ -18,11 +18,21 @@ import os
 import time
 import uuid
 
+from google.api_core.client_options import ClientOptions
 import pytest
 
 from google.cloud import monitoring_v3
 from google.cloud.sql.connector import Connector
 from google.cloud.sql.connector import IPTypes
+from google.cloud.sql.connector import telemetry
+
+_EXPECTED_METRIC_TYPES = (
+    "cloudsql.googleapis.com/client/connector/open_connection_count",
+    "cloudsql.googleapis.com/client/connector/connect_latencies",
+    "cloudsql.googleapis.com/client/connector/open_connections",
+    "cloudsql.googleapis.com/client/connector/closed_connection_count",
+    "cloudsql.googleapis.com/client/connector/connection_durations",
+)
 
 
 @pytest.mark.skipif(
@@ -30,52 +40,75 @@ from google.cloud.sql.connector import IPTypes
     reason="POSTGRES_CONNECTION_NAME not configured for system tests",
 )
 def test_builtin_metrics_export_to_cloud_monitoring() -> None:
-    """Verify built-in metrics export and arrive in Cloud Monitoring on close()."""
+    """Verify all five built-in metrics export and arrive in Cloud Monitoring."""
     conn_name = os.environ["POSTGRES_CONNECTION_NAME"]
     project, _region, instance = conn_name.split(":")
+    quota_project = os.environ.get("QUOTA_PROJECT") or project
     app_name = f"python-metrics-e2e-{uuid.uuid4().hex[:8]}"
 
-    with Connector(
-        ip_type=IPTypes.PUBLIC,
-        enable_builtin_metrics=True,
-        application_name=app_name,
-    ) as connector:
-        conn = connector.connect(
-            conn_name,
-            "pg8000",
-            user=os.environ["POSTGRES_USER"],
-            password=os.environ["POSTGRES_PASS"],
-            db=os.environ["POSTGRES_DB"],
-        )
-        conn.close()
-
-    client = monitoring_v3.MetricServiceClient()
-    now = time.time()
-    interval = monitoring_v3.TimeInterval(
-        start_time={"seconds": int(now - 300)},
-        end_time={"seconds": int(now + 60)},
+    prev_interval_ms = telemetry.DEFAULT_EXPORT_INTERVAL_MS
+    telemetry.DEFAULT_EXPORT_INTERVAL_MS = 5_000
+    client = monitoring_v3.MetricServiceClient(
+        client_options=ClientOptions(quota_project_id=quota_project)
     )
-    metric_filter = (
-        'metric.type = "cloudsql.googleapis.com/client/connector/open_connection_count" '
-        f'AND resource.type = "cloudsql.googleapis.com/InstanceClient" '
-        f'AND resource.labels.resource_id = "{project}:{instance}" '
-        f'AND resource.labels.application_name = "{app_name}"'
-    )
-    deadline = time.monotonic() + 90.0
-    found = False
-    while time.monotonic() < deadline:
-        results = list(
-            client.list_time_series(
-                request={
-                    "name": f"projects/{project}",
-                    "filter": metric_filter,
-                    "interval": interval,
-                    "view": monitoring_v3.ListTimeSeriesRequest.TimeSeriesView.FULL,
-                }
+    start_ts = int(time.time()) - 60
+    found_types: set[str] = set()
+    try:
+        with Connector(
+            ip_type=IPTypes.PUBLIC,
+            quota_project=quota_project,
+            enable_builtin_metrics=True,
+            application_name=app_name,
+        ) as connector:
+            conn = connector.connect(
+                conn_name,
+                "pg8000",
+                user=os.environ["POSTGRES_USER"],
+                password=os.environ["POSTGRES_PASS"],
+                db=os.environ["POSTGRES_DB"],
             )
-        )
-        if results:
-            found = True
-            break
-        time.sleep(5.0)
-    assert found, f"Expected Cloud Monitoring series for application_name={app_name}"
+            conn.close()
+
+            # Keep the connector open while polling so the periodic exporter
+            # (with its full 10s export timeout) completes even under cold WIF
+            # token exchange.
+            deadline = time.monotonic() + 90.0
+            while time.monotonic() < deadline and len(found_types) < len(
+                _EXPECTED_METRIC_TYPES
+            ):
+                interval = monitoring_v3.TimeInterval(
+                    start_time={"seconds": start_ts},
+                    end_time={"seconds": int(time.time()) + 60},
+                )
+                for metric_type in _EXPECTED_METRIC_TYPES:
+                    if metric_type in found_types:
+                        continue
+                    metric_filter = (
+                        f'metric.type = "{metric_type}" '
+                        'AND resource.type = "cloudsql.googleapis.com/InstanceClient" '
+                        f'AND resource.labels.resource_id = "{project}:{instance}" '
+                        f'AND resource.labels.application_name = "{app_name}"'
+                    )
+                    results = list(
+                        client.list_time_series(
+                            request={
+                                "name": f"projects/{project}",
+                                "filter": metric_filter,
+                                "interval": interval,
+                                "view": monitoring_v3.ListTimeSeriesRequest.TimeSeriesView.FULL,
+                            }
+                        )
+                    )
+                    if results:
+                        found_types.add(metric_type)
+                if len(found_types) < len(_EXPECTED_METRIC_TYPES):
+                    time.sleep(5.0)
+    finally:
+        telemetry.DEFAULT_EXPORT_INTERVAL_MS = prev_interval_ms
+        client.transport.close()
+
+    missing = set(_EXPECTED_METRIC_TYPES) - found_types
+    assert not missing, (
+        f"Expected all Cloud Monitoring metric series for application_name={app_name}, "
+        f"missing: {sorted(missing)}"
+    )

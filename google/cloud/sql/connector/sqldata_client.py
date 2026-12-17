@@ -23,6 +23,7 @@ import queue
 import socket
 import threading
 from typing import Any
+import weakref
 
 from google.api_core.client_options import ClientOptions
 from google.api_core.exceptions import FailedPrecondition
@@ -33,6 +34,7 @@ import grpc
 from google.cloud import sqladmin_v1beta4  # type: ignore[attr-defined]
 from google.cloud.sql.connector.enums import IPTypes
 from google.cloud.sql.connector.exceptions import CloudSQLIPTypeError
+from google.cloud.sql.connector.telemetry import UNKNOWN_VALUE
 
 SERVER_PROXY_PORT = 3307
 _EOF_SENTINEL = object()
@@ -139,6 +141,41 @@ class SqlDataRawIO(io.RawIOBase):
             self._sock.close()
 
 
+def _finalize_sqldata_socket(
+    request_queue: _RequestQueue,
+    response_stream: Any,
+    on_initial_error: Callable[[Exception], None] | None,
+    on_close: Callable[[], None] | None,
+    lifecycle_state: dict[str, Any],
+) -> None:
+    """Clean up resources and emit close/error callbacks if GC'd without close()."""
+    try:
+        request_queue.close()
+    except Exception:  # noqa: BLE001, S110
+        pass
+    try:
+        if hasattr(response_stream, "cancel"):
+            response_stream.cancel()
+    except Exception:  # noqa: BLE001, S110
+        pass
+    if (
+        not lifecycle_state["first_read_done"]
+        and lifecycle_state["error"] is not None
+        and not lifecycle_state["initial_error_reported"]
+        and on_initial_error is not None
+    ):
+        lifecycle_state["initial_error_reported"] = True
+        try:
+            on_initial_error(lifecycle_state["error"])
+        except Exception:  # noqa: BLE001, S110
+            pass
+    if on_close is not None:
+        try:
+            on_close()
+        except Exception:  # noqa: BLE001, S110
+            pass
+
+
 class SqlDataSocket(socket.socket):
     """Direct in-process socket adapter connected to a synchronous gRPC SqlData stream.
 
@@ -175,17 +212,46 @@ class SqlDataSocket(socket.socket):
         self._read_buf = b""
         self._read_offset = 0
         self._closed = False
-        self._first_read_done = False
+        self._server_terminated = False
+        self._lifecycle_state: dict[str, Any] = {
+            "first_read_done": False,
+            "error": None,
+            "initial_error_reported": False,
+        }
         self._write_buffer = bytearray()
         self._direct_sock: socket.socket | None = None
-        self._error: Exception | None = None
         self._close_lock = threading.Lock()
+        self._finalizer = weakref.finalize(
+            self,
+            _finalize_sqldata_socket,
+            request_queue,
+            response_stream,
+            on_initial_error,
+            on_close,
+            self._lifecycle_state,
+        )
 
         # Start background stream consumer thread
         self._reader_thread = threading.Thread(
             target=self._reader_loop, daemon=True, name="sqldata-reader"
         )
         self._reader_thread.start()
+
+    @property
+    def _first_read_done(self) -> bool:
+        return bool(self._lifecycle_state["first_read_done"])
+
+    @_first_read_done.setter
+    def _first_read_done(self, value: bool) -> None:
+        self._lifecycle_state["first_read_done"] = value
+
+    @property
+    def _error(self) -> Exception | None:
+        return self._lifecycle_state["error"]
+
+    @_error.setter
+    def _error(self, value: Exception | None) -> None:
+        self._lifecycle_state["error"] = value
 
     def _reader_loop(self) -> None:
         try:
@@ -209,7 +275,7 @@ class SqlDataSocket(socket.socket):
                     and resp.terminate_session
                 ):
                     logger.debug("Received TerminateSession from server")
-                    self._closed = True
+                    self._server_terminated = True
                     break
                 if not self._first_read_done:
                     self._first_read_done = True
@@ -235,6 +301,7 @@ class SqlDataSocket(socket.socket):
                     and is_failed_precondition_error(e)
                 )
                 if not self._first_read_done and not will_fallback and self._on_initial_error:
+                    self._lifecycle_state["initial_error_reported"] = True
                     self._on_initial_error(e)
         finally:
             self._read_queue.put(_EOF_SENTINEL)
@@ -245,7 +312,7 @@ class SqlDataSocket(socket.socket):
         if self._direct_sock is not None:
             self._direct_sock.sendall(data, flags)
             return
-        if self._closed:
+        if self._closed or self._server_terminated:
             raise BrokenPipeError(errno.EPIPE, "Socket is closed")
         if not data:
             return
@@ -287,7 +354,7 @@ class SqlDataSocket(socket.socket):
         try:
             item = self._read_queue.get(block=True, timeout=self._timeout)
         except queue.Empty:
-            if self._closed:
+            if self._closed or self._server_terminated:
                 return b""
             raise TimeoutError("timed out")
 
@@ -434,6 +501,7 @@ class SqlDataSocket(socket.socket):
             if self._closed:
                 return
             self._closed = True
+        self._finalizer.detach()
 
         if self._direct_sock is not None:
             try:
@@ -461,6 +529,18 @@ class SqlDataSocket(socket.socket):
             super().close()
         except Exception:  # noqa: BLE001, S110
             pass
+
+        if (
+            not self._first_read_done
+            and self._error is not None
+            and not self._lifecycle_state["initial_error_reported"]
+            and self._on_initial_error is not None
+        ):
+            self._lifecycle_state["initial_error_reported"] = True
+            try:
+                self._on_initial_error(self._error)
+            except Exception:  # noqa: BLE001, S110
+                pass
 
         if self._on_close:
             try:
@@ -505,7 +585,8 @@ class SqlDataClient:
         on_fallback_error: Callable[[Exception], None] | None = None,
         on_direct_socket: Callable[[socket.socket, IPTypes, str, float], socket.socket]
         | None = None,
-        on_direct_error: Callable[[Exception, IPTypes, str, float], None] | None = None,
+        on_direct_error: Callable[[Exception, IPTypes | str, str, float, bool], None]
+        | None = None,
     ) -> socket.socket:
         """Connects via synchronous gRPC and returns a SqlDataSocket or direct TLS fallback socket."""
         import time
@@ -514,8 +595,28 @@ class SqlDataClient:
 
         async def get_direct_socket_sync_factory(
             direct_start: float,
+            reported_flag: list[bool] | None = None,
         ) -> Callable[[], socket.socket]:
-            conn_info = await get_conn_info()
+            def _emit_direct_error(
+                err: Exception,
+                resolved_type: IPTypes | str,
+                db_version: str,
+                *,
+                is_refresh: bool = False,
+            ) -> None:
+                if reported_flag is not None:
+                    reported_flag[0] = True
+                if on_direct_error is not None:
+                    on_direct_error(
+                        err, resolved_type, db_version, direct_start, is_refresh
+                    )
+
+            try:
+                conn_info = await get_conn_info()
+            except Exception as err:
+                _emit_direct_error(err, UNKNOWN_VALUE, "", is_refresh=True)
+                raise
+
             db_version = getattr(conn_info, "database_version", "") or ""
             target_pairs: list[tuple[str, IPTypes]] = []
             for t in [IPTypes.PRIVATE, IPTypes.PSC, IPTypes.PUBLIC]:
@@ -526,19 +627,22 @@ class SqlDataClient:
                     logger.debug(f"IP type {t} not available: {e}")
                     continue
             if not target_pairs:
-                err = ValueError(
+                no_ip_err = ValueError(
                     "Cannot fallback to direct connection: no IP address available."
                 )
-                if on_direct_error is not None:
-                    on_direct_error(err, IPTypes.PUBLIC, db_version, direct_start)
-                raise err
-            ssl_context = (
-                await conn_info.create_ssl_context(
-                    enable_iam_auth, on_cn_fallback=on_cn_fallback
+                _emit_direct_error(no_ip_err, UNKNOWN_VALUE, db_version)
+                raise no_ip_err
+            try:
+                ssl_context = (
+                    await conn_info.create_ssl_context(
+                        enable_iam_auth, on_cn_fallback=on_cn_fallback
+                    )
+                    if on_cn_fallback is not None
+                    else await conn_info.create_ssl_context(enable_iam_auth)
                 )
-                if on_cn_fallback is not None
-                else await conn_info.create_ssl_context(enable_iam_auth)
-            )
+            except Exception as err:
+                _emit_direct_error(err, target_pairs[0][1], db_version)
+                raise
 
             def create_direct_sock() -> socket.socket:
                 last_ex: Exception | None = None
@@ -569,16 +673,9 @@ class SqlDataClient:
                     except Exception as e:  # noqa: BLE001
                         logger.debug(f"Direct TLS connection to {target_ip} failed: {e}")
                         last_ex = e
-                if last_ex:
-                    if on_direct_error is not None:
-                        on_direct_error(last_ex, last_ip_type, db_version, direct_start)
-                    raise last_ex
-                err = ValueError(
-                    "Cannot fallback to direct connection: no IP address available."
-                )
-                if on_direct_error is not None:
-                    on_direct_error(err, last_ip_type, db_version, direct_start)
-                raise err
+                assert last_ex is not None
+                _emit_direct_error(last_ex, last_ip_type, db_version)
+                raise last_ex
 
             return create_direct_sock
 
@@ -618,14 +715,15 @@ class SqlDataClient:
         def fallback_fn() -> socket.socket:
             on_fallback(instance_connection_name)
             direct_start = time.monotonic()
+            reported_flag = [False]
             try:
                 create_direct_sock_fn = asyncio.run_coroutine_threadsafe(
-                    get_direct_socket_sync_factory(direct_start), loop
+                    get_direct_socket_sync_factory(direct_start, reported_flag), loop
                 ).result(timeout=connect_timeout)
             except Exception as e:
                 logger.debug(f"Could not prepare direct fallback factory: {e}")
-                if on_direct_error is not None:
-                    on_direct_error(e, IPTypes.PUBLIC, "", direct_start)
+                if not reported_flag[0] and on_direct_error is not None:
+                    on_direct_error(e, UNKNOWN_VALUE, "", direct_start, False)
                 raise ValueError(
                     "No direct fallback connection factory available."
                 ) from e

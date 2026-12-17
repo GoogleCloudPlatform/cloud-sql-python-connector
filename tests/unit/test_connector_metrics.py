@@ -16,7 +16,10 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Callable
+import threading
+import time
 from typing import Any
+from unittest.mock import AsyncMock
 from unittest.mock import MagicMock
 from unittest.mock import patch
 
@@ -24,18 +27,23 @@ from google.auth.credentials import Credentials
 import grpc
 import pytest
 
+from google.cloud import sqladmin_v1beta4
 from google.cloud.sql.connector import ComputePlatform
 from google.cloud.sql.connector import Connector
 from google.cloud.sql.connector import create_async_connector
 from google.cloud.sql.connector import IPTypes
 from google.cloud.sql.connector.client import CloudSQLClient
+from google.cloud.sql.connector.exceptions import ClosedConnectorError
 from google.cloud.sql.connector.exceptions import IncompatibleDriverError
 from google.cloud.sql.connector.exceptions import ResourceExhaustedError
 from google.cloud.sql.connector.sqldata_client import SqlDataSocket
+from google.cloud.sql.connector.telemetry import InstrumentedSocket
 from google.cloud.sql.connector.telemetry import MetricAttributes
 from google.cloud.sql.connector.telemetry import STATUS_API_CALL_FAILED
+from google.cloud.sql.connector.telemetry import STATUS_REFRESH_FAILED_ERROR
 from google.cloud.sql.connector.telemetry import STATUS_RESOURCE_EXHAUSTED
 from google.cloud.sql.connector.telemetry import STATUS_USER_ERROR
+from google.cloud.sql.connector.telemetry import UNKNOWN_VALUE
 
 
 class _CountingRecorder:
@@ -47,8 +55,13 @@ class _CountingRecorder:
         self.latencies: list[tuple[MetricAttributes, float]] = []
         self.durations: list[tuple[MetricAttributes, float]] = []
 
-    def set_database_engine(self, engine: str) -> None:
+    @property
+    def database_engine(self) -> str:
+        return self.engine
+
+    def with_database_engine(self, engine: str) -> _CountingRecorder:
         self.engine = engine
+        return self
 
     def record_open_connection(self, attrs: MetricAttributes) -> None:
         self.open_connections += 1
@@ -347,3 +360,450 @@ async def test_sql_data_socket_keeps_type_for_psycopg() -> None:
         assert isinstance(sock, SqlDataSocket)
     finally:
         sock.close()
+
+
+def test_invalid_compute_platform_does_not_leak_thread(
+    fake_credentials: Credentials,
+) -> None:
+    with (
+        patch("google.cloud.sql.connector.connector.Thread") as mock_thread,
+        pytest.raises(ValueError, match="Incorrect value for compute_platform"),
+    ):
+        Connector(credentials=fake_credentials, compute_platform="invalid_platform")
+    mock_thread.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_connect_async_offloads_telemetry_init_and_handles_close_race(
+    fake_credentials: Credentials, fake_client: CloudSQLClient
+) -> None:
+    loop_thread_id = threading.get_ident()
+    init_thread_ids: list[int] = []
+
+    async with Connector(
+        credentials=fake_credentials, loop=asyncio.get_running_loop()
+    ) as connector:
+        connector._client = fake_client
+
+        def _fake_start() -> None:
+            init_thread_ids.append(threading.get_ident())
+            connector._telemetry_started = True
+            connector._closed = True
+
+        connector._ensure_telemetry_started = _fake_start  # type: ignore[method-assign]
+        with pytest.raises(ClosedConnectorError):
+            await connector.connect_async(
+                "test-project:test-region:test-instance", "pg8000"
+            )
+    assert len(init_thread_ids) == 1
+    assert init_thread_ids[0] != loop_thread_id
+
+
+@pytest.mark.asyncio
+async def test_iam_username_formatting_errors_recorded_direct_and_sqldata(
+    fake_credentials: Credentials, fake_client: CloudSQLClient
+) -> None:
+    connect_string = "test-project:test-region:test-instance"
+    rec = _CountingRecorder()
+    async with Connector(
+        credentials=fake_credentials, loop=asyncio.get_running_loop()
+    ) as connector:
+        connector._client = fake_client
+        connector._metric_recorders[("test-project", "test-region", "test-instance")] = (
+            rec  # type: ignore[assignment]
+        )
+        # Direct IP path: missing 'user' kwarg raises KeyError and records user_error
+        with pytest.raises(KeyError):
+            await connector.connect_async(
+                connect_string, "pg8000", enable_iam_auth=True
+            )
+        assert len(rec.open_count) == 1
+        assert rec.open_count[0].attempt_status == STATUS_USER_ERROR
+        assert rec.open_count[0].ip_type == IPTypes.PUBLIC
+
+        # SQL Data path: missing 'user' kwarg raises KeyError and records user_error
+        with pytest.raises(KeyError):
+            await connector.connect_async(
+                connect_string,
+                "pg8000",
+                ip_type=IPTypes.SQL_DATA,
+                enable_iam_auth=True,
+            )
+        assert len(rec.open_count) == 2
+        assert rec.open_count[1].attempt_status == STATUS_USER_ERROR
+        assert rec.open_count[1].ip_type == IPTypes.SQL_DATA
+
+
+@pytest.mark.asyncio
+async def test_sync_driver_early_close_and_connect_failure_metrics(
+    fake_credentials: Credentials, fake_client: CloudSQLClient
+) -> None:
+    connect_string = "test-project:test-region:test-instance"
+    rec = _CountingRecorder()
+
+    def _close_during_connect(_ip: str, sock: Any, **_kw: Any) -> Any:
+        # Simulate socket closing BEFORE connector() returns to the event loop
+        sock.close()
+        sock.close()
+        return MagicMock(sock=sock)
+
+    async with Connector(
+        credentials=fake_credentials, loop=asyncio.get_running_loop()
+    ) as connector:
+        connector._client = fake_client
+        connector._metric_recorders[("test-project", "test-region", "test-instance")] = (
+            rec  # type: ignore[assignment]
+        )
+        fake_raw = MagicMock()
+        fake_ssl = MagicMock()
+        with (
+            patch("socket.create_connection", return_value=fake_raw),
+            patch(
+                "google.cloud.sql.connector.connection_info.ConnectionInfo.create_ssl_context"
+            ) as mock_ctx_fn,
+            patch(
+                "google.cloud.sql.connector.pg8000.connect",
+                side_effect=_close_during_connect,
+            ),
+        ):
+            mock_ctx = MagicMock()
+            mock_ctx.wrap_socket.return_value = fake_ssl
+            mock_ctx_fn.return_value = mock_ctx
+
+            await connector.connect_async(
+                connect_string, "pg8000", user="u", password="p", db="d"
+            )
+            # Early close must be recorded immediately once open is recorded -> 0 open
+            assert rec.open_connections == 0
+            assert len(rec.open_count) == 1
+            assert len(rec.closed_count) == 1
+            assert len(rec.durations) == 1
+
+        # Now simulate driver connect failing -> closes sock without recording open/close
+        rec2 = _CountingRecorder()
+        connector._metric_recorders[("test-project", "test-region", "test-instance")] = (
+            rec2  # type: ignore[assignment]
+        )
+        with (
+            patch("socket.create_connection", return_value=fake_raw),
+            patch(
+                "google.cloud.sql.connector.connection_info.ConnectionInfo.create_ssl_context"
+            ) as mock_ctx_fn,
+            patch(
+                "google.cloud.sql.connector.pg8000.connect",
+                side_effect=RuntimeError("auth failed"),
+            ),
+            pytest.raises(RuntimeError, match="auth failed"),
+        ):
+            mock_ctx = MagicMock()
+            mock_ctx.wrap_socket.return_value = fake_ssl
+            mock_ctx_fn.return_value = mock_ctx
+
+            await connector.connect_async(
+                connect_string, "pg8000", user="u", password="p", db="d"
+            )
+        assert rec2.open_connections == 0
+        assert len(rec2.closed_count) == 0
+        assert len(rec2.open_count) == 1
+        assert rec2.open_count[0].dial_status == "error"
+
+
+def test_asyncpg_close_hook_already_closed_and_missing_listener() -> None:
+    rec = _CountingRecorder()
+    attrs = MetricAttributes(ip_type=IPTypes.PUBLIC)
+
+    class _AlreadyClosedConn:
+        def add_termination_listener(self, cb: Callable[[Any], None]) -> None:
+            self._cb = cb
+
+        def is_closed(self) -> bool:
+            return True
+
+    conn = _AlreadyClosedConn()
+    rec.record_open_connection(attrs)
+    Connector._attach_asyncpg_close_hook(conn, rec, attrs, time.monotonic())  # type: ignore[arg-type]
+    assert rec.open_connections == 0
+    assert len(rec.closed_count) == 1
+    # Calling the registered callback afterwards is a no-op
+    conn._cb(conn)
+    assert rec.open_connections == 0
+    assert len(rec.closed_count) == 1
+
+    # Connection without add_termination_listener is a safe no-op
+    Connector._attach_asyncpg_close_hook(object(), rec, attrs, time.monotonic())  # type: ignore[arg-type]
+
+
+@pytest.mark.asyncio
+async def test_sql_data_success_and_terminate_session_metrics(
+    fake_credentials: Credentials, fake_client: CloudSQLClient
+) -> None:
+    connect_string = "test-project:test-region:test-instance"
+    rec = _CountingRecorder()
+
+    def _ok_then_terminate_stream() -> Any:
+        yield sqladmin_v1beta4.StreamSqlDataResponse(
+            data=sqladmin_v1beta4.DataPacket(data=b"hello")
+        )
+        yield sqladmin_v1beta4.StreamSqlDataResponse(
+            terminate_session=sqladmin_v1beta4.TerminateSession()
+        )
+
+    captured_socks: list[Any] = []
+
+    def _fake_driver_read(_ip: str, sock: Any, **_kw: Any) -> Any:
+        captured_socks.append(sock)
+        assert sock.recv(5) == b"hello"
+        return MagicMock(sock=sock)
+
+    async with Connector(
+        credentials=fake_credentials,
+        loop=asyncio.get_running_loop(),
+        ip_type=IPTypes.SQL_DATA,
+    ) as connector:
+        connector._client = fake_client
+        connector._metric_recorders[("test-project", "test-region", "test-instance")] = (
+            rec  # type: ignore[assignment]
+        )
+        fake_grpc_client = MagicMock()
+        fake_grpc_client.transport.stream_sql_data.side_effect = (
+            lambda *_a, **_kw: _ok_then_terminate_stream()
+        )
+        with (
+            patch(
+                "google.cloud.sql.connector.sqldata_client.sqladmin_v1beta4.SqlDataServiceClient",
+                return_value=fake_grpc_client,
+            ),
+            patch(
+                "google.cloud.sql.connector.pg8000.connect",
+                side_effect=_fake_driver_read,
+            ),
+        ):
+            await connector.connect_async(
+                connect_string, "pg8000", user="u", password="p", db="d"
+            )
+        await asyncio.sleep(0.05)
+        assert rec.open_connections == 1
+        captured_socks[0].close()
+        assert rec.open_connections == 0
+        assert len(rec.closed_count) == 1
+        assert len(rec.durations) == 1
+
+
+@pytest.mark.asyncio
+async def test_sql_data_immediate_fallback_direct_tls_metrics(
+    fake_credentials: Credentials, fake_client: CloudSQLClient
+) -> None:
+    connect_string = "test-project:test-region:test-instance"
+    rec_fb = _CountingRecorder()
+    fb_socks: list[Any] = []
+    async with Connector(
+        credentials=fake_credentials,
+        loop=asyncio.get_running_loop(),
+        ip_type=IPTypes.SQL_DATA,
+    ) as connector:
+        connector._client = fake_client
+        connector._metric_recorders[("test-project", "test-region", "test-instance")] = (
+            rec_fb  # type: ignore[assignment]
+        )
+        fake_grpc_client = MagicMock()
+        fake_grpc_client.transport.stream_sql_data.side_effect = _FakeRpcError(
+            grpc.StatusCode.FAILED_PRECONDITION, "not enabled"
+        )
+        fake_raw = MagicMock()
+        fake_ssl = MagicMock()
+        with (
+            patch(
+                "google.cloud.sql.connector.sqldata_client.sqladmin_v1beta4.SqlDataServiceClient",
+                return_value=fake_grpc_client,
+            ),
+            patch("socket.create_connection", return_value=fake_raw),
+            patch(
+                "google.cloud.sql.connector.connection_info.ConnectionInfo.create_ssl_context"
+            ) as mock_ctx_fn,
+            patch(
+                "google.cloud.sql.connector.pg8000.connect",
+                side_effect=lambda _ip, s, **_kw: (fb_socks.append(s), MagicMock())[1],
+            ),
+        ):
+            mock_ctx = MagicMock()
+            mock_ctx.wrap_socket.return_value = fake_ssl
+            mock_ctx_fn.return_value = mock_ctx
+            await connector.connect_async(
+                connect_string, "pg8000", user="u", password="p", db="d"
+            )
+        assert isinstance(fb_socks[0], InstrumentedSocket)
+        assert rec_fb.engine == "postgresql"
+        assert rec_fb.open_connections == 1
+        assert len(rec_fb.open_count) == 2  # SQL Data failure + direct success
+        assert rec_fb.open_count[0].ip_type == IPTypes.SQL_DATA
+        assert rec_fb.open_count[0].attempt_status == STATUS_API_CALL_FAILED
+        assert rec_fb.open_count[1].ip_type == IPTypes.PUBLIC
+        assert rec_fb.open_count[1].attempt_status == "success"
+        fb_socks[0].close()
+        assert rec_fb.open_connections == 0
+        assert len(rec_fb.closed_count) == 1
+
+
+@pytest.mark.asyncio
+async def test_sql_data_fallback_skips_instrumented_socket_when_disabled(
+    fake_credentials: Credentials, fake_client: CloudSQLClient
+) -> None:
+    connect_string = "test-project:test-region:test-instance"
+    fb_disabled_socks: list[Any] = []
+    async with Connector(
+        credentials=fake_credentials,
+        loop=asyncio.get_running_loop(),
+        ip_type=IPTypes.SQL_DATA,
+        enable_builtin_metrics=False,
+    ) as connector:
+        connector._client = fake_client
+        fake_grpc_client = MagicMock()
+        fake_grpc_client.transport.stream_sql_data.side_effect = _FakeRpcError(
+            grpc.StatusCode.FAILED_PRECONDITION, "not enabled"
+        )
+        fake_raw = MagicMock()
+        fake_ssl = MagicMock()
+        with (
+            patch(
+                "google.cloud.sql.connector.sqldata_client.sqladmin_v1beta4.SqlDataServiceClient",
+                return_value=fake_grpc_client,
+            ),
+            patch("socket.create_connection", return_value=fake_raw),
+            patch(
+                "google.cloud.sql.connector.connection_info.ConnectionInfo.create_ssl_context"
+            ) as mock_ctx_fn,
+            patch(
+                "google.cloud.sql.connector.pg8000.connect",
+                side_effect=lambda _ip, s, **_kw: (
+                    fb_disabled_socks.append(s),
+                    MagicMock(),
+                )[1],
+            ),
+        ):
+            mock_ctx = MagicMock()
+            mock_ctx.wrap_socket.return_value = fake_ssl
+            mock_ctx_fn.return_value = mock_ctx
+            await connector.connect_async(
+                connect_string, "pg8000", user="u", password="p", db="d"
+            )
+        assert fb_disabled_socks[0] is fake_ssl
+
+
+@pytest.mark.asyncio
+async def test_sql_data_cached_fallback_refresh_and_connect_errors(
+    fake_credentials: Credentials, fake_client: CloudSQLClient
+) -> None:
+    connect_string = "test-project:test-region:test-instance"
+    # 1. Cached fallback get_conn_info() failure -> recorded ONCE as refresh_failed_error + unknown IP
+    rec_err = _CountingRecorder()
+    async with Connector(
+        credentials=fake_credentials,
+        loop=asyncio.get_running_loop(),
+        ip_type=IPTypes.SQL_DATA,
+    ) as connector:
+        connector._client = fake_client
+        connector._metric_recorders[("test-project", "test-region", "test-instance")] = (
+            rec_err  # type: ignore[assignment]
+        )
+        connector._sql_data_fallback_cache.add(connect_string)
+        fake_cache = MagicMock()
+        fake_cache.connect_info = AsyncMock(side_effect=RuntimeError("admin down"))
+        fake_cache.force_refresh = AsyncMock()
+        fake_cache.close = AsyncMock()
+        with (
+            patch.object(connector, "_get_or_create_cache", return_value=fake_cache),
+            pytest.raises(RuntimeError, match="admin down"),
+        ):
+            await connector.connect_async(
+                connect_string, "pg8000", user="u", password="p", db="d"
+            )
+        assert len(rec_err.open_count) == 1
+        assert rec_err.open_count[0].ip_type == UNKNOWN_VALUE
+        assert rec_err.open_count[0].attempt_status == STATUS_REFRESH_FAILED_ERROR
+
+
+@pytest.mark.asyncio
+async def test_sql_data_non_fallback_connect_error_and_driver_failure(
+    fake_credentials: Credentials,
+) -> None:
+    connect_string = "test-project:test-region:test-instance"
+    rec_err2 = _CountingRecorder()
+    async with Connector(
+        credentials=fake_credentials,
+        loop=asyncio.get_running_loop(),
+        ip_type=IPTypes.SQL_DATA,
+    ) as connector:
+        connector._metric_recorders[("test-project", "test-region", "test-instance")] = (
+            rec_err2  # type: ignore[assignment]
+        )
+        fake_grpc_client = MagicMock()
+        fake_grpc_client.transport.stream_sql_data.side_effect = _FakeRpcError(
+            grpc.StatusCode.UNAVAILABLE, "unavailable"
+        )
+        with (
+            patch(
+                "google.cloud.sql.connector.sqldata_client.sqladmin_v1beta4.SqlDataServiceClient",
+                return_value=fake_grpc_client,
+            ),
+            pytest.raises(_FakeRpcError),
+        ):
+            await connector.connect_async(
+                connect_string, "pg8000", user="u", password="p", db="d"
+            )
+        assert len(rec_err2.open_count) == 1
+        assert rec_err2.open_count[0].ip_type == IPTypes.SQL_DATA
+        assert rec_err2.open_count[0].attempt_status == STATUS_API_CALL_FAILED
+
+        # Driver connect error after SqlDataSocket opens -> records SQL Data failure
+        fake_grpc_client.transport.stream_sql_data.side_effect = lambda *_a, **_kw: iter(
+            []
+        )
+        with (
+            patch(
+                "google.cloud.sql.connector.sqldata_client.sqladmin_v1beta4.SqlDataServiceClient",
+                return_value=fake_grpc_client,
+            ),
+            patch(
+                "google.cloud.sql.connector.pg8000.connect",
+                side_effect=RuntimeError("driver boom"),
+            ),
+            pytest.raises(RuntimeError, match="driver boom"),
+        ):
+            await connector.connect_async(
+                connect_string, "pg8000", user="u", password="p", db="d"
+            )
+        assert len(rec_err2.open_count) == 2
+        assert rec_err2.open_count[1].ip_type == IPTypes.SQL_DATA
+
+
+@pytest.mark.asyncio
+async def test_close_async_shuts_down_telemetry_after_caches_and_sqldata(
+    fake_credentials: Credentials,
+) -> None:
+    events: list[str] = []
+    connector = Connector(
+        credentials=fake_credentials, loop=asyncio.get_running_loop()
+    )
+    fake_cache = MagicMock()
+
+    async def _cache_close() -> None:
+        events.append("cache")
+
+    fake_cache.close = _cache_close
+    connector._cache[("p:r:i", False)] = fake_cache
+
+    fake_sqldata = MagicMock()
+
+    async def _sqldata_close() -> None:
+        events.append("sqldata")
+
+    fake_sqldata.close = _sqldata_close
+    connector._sqldata_clients.add(fake_sqldata)
+
+    async def _telemetry_close() -> None:
+        events.append("telemetry")
+
+    connector._shutdown_telemetry = _telemetry_close  # type: ignore[method-assign]
+    await connector.close_async()
+    assert events[-1] == "telemetry"
+    assert set(events[:-1]) == {"cache", "sqldata"}

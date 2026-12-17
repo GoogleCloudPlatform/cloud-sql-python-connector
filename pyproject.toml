@@ -46,7 +46,7 @@ dependencies = [
     "dnspython>=2.0.0",
     "Requests",
     "google-auth>=2.63.3",
-    "google-cloud-monitoring>=2.12",
+    "google-cloud-monitoring>=2.18.0",
     "google-cloud-sql>=0.1.1",
     "opentelemetry-api>=1.30,<2",
     "opentelemetry-sdk>=1.30,<2",

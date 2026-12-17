@@ -66,6 +66,7 @@ from google.cloud.sql.connector.telemetry import InstrumentedSocket
 from google.cloud.sql.connector.telemetry import MetricAttributes
 from google.cloud.sql.connector.telemetry import MetricRecorderType
 from google.cloud.sql.connector.telemetry import NullMetricRecorder
+from google.cloud.sql.connector.telemetry import validate_compute_platform
 from google.cloud.sql.connector.tls_verify import is_authorized_domain_name
 from google.cloud.sql.connector.tls_verify import log_cn_fallback_warning
 from google.cloud.sql.connector.tls_verify import normalize_dns_name
@@ -218,6 +219,8 @@ class Connector(_TelemetryMixin):
         if isinstance(refresh_strategy, str):
             refresh_strategy = RefreshStrategy._from_str(refresh_strategy)
         self._refresh_strategy = refresh_strategy
+        # Validate compute_platform eagerly before starting any background thread.
+        validated_compute_platform = validate_compute_platform(compute_platform)
         # if event loop is given, use for background tasks
         if loop:
             self._loop: asyncio.AbstractEventLoop = loop
@@ -324,7 +327,7 @@ class Connector(_TelemetryMixin):
         self._init_telemetry(
             enable_builtin_metrics=enable_builtin_metrics,
             application_name=application_name,
-            compute_platform=compute_platform,
+            compute_platform=validated_compute_platform,
             credentials=credentials if not used_adc else None,
             used_adc=used_adc,
             universe_domain=self.universe_domain,
@@ -513,6 +516,13 @@ class Connector(_TelemetryMixin):
         if isinstance(ip_type, str):
             ip_type = IPTypes._from_str(ip_type)
 
+        if self._enable_builtin_metrics and not self._telemetry_started:
+            await self._loop.run_in_executor(None, self._ensure_telemetry_started)
+            if self._closed:
+                raise ClosedConnectorError(
+                    "Connection attempt failed because the connector has already been closed."
+                )
+
         start_time = time.monotonic()
         conn_name = await self._resolver.resolve(instance_connection_string)
         mr = self._metric_recorder(
@@ -522,10 +532,12 @@ class Connector(_TelemetryMixin):
         def _record_dial_failure(
             err: BaseException,
             *,
-            fail_ip_type: IPTypes = ip_type,
+            fail_ip_type: IPTypes | str = ip_type,
             fail_start: float = start_time,
             is_refresh: bool = False,
+            recorder: MetricRecorderType | None = None,
         ) -> None:
+            target_mr = mr if recorder is None else recorder
             part, attempt_status = classify_dial_error(err, is_refresh=is_refresh)
             fail_attrs = MetricAttributes(
                 iam_authn=enable_iam_auth,
@@ -534,10 +546,10 @@ class Connector(_TelemetryMixin):
                 connection_part=part,
                 attempt_status=attempt_status,
             )
-            mr.record_connect_latencies(
+            target_mr.record_connect_latencies(
                 fail_attrs, max(0.0, (time.monotonic() - fail_start) * 1000.0)
             )
-            mr.record_open_connection_count(fail_attrs)
+            target_mr.record_open_connection_count(fail_attrs)
 
         if ip_type != IPTypes.SQL_DATA:
             monitored_cache = self._get_or_create_cache(
@@ -591,10 +603,14 @@ class Connector(_TelemetryMixin):
 
                 logger.debug(f"['{conn_name}']: Connecting via SQL Data Service tunnel")
                 if enable_iam_auth:
-                    engine = DriverMapping[driver.upper()].value
-                    formatted_user = format_database_user(
-                        engine, kwargs["user"]
-                    )
+                    try:
+                        engine = DriverMapping[driver.upper()].value
+                        formatted_user = format_database_user(
+                            engine, kwargs["user"]
+                        )
+                    except Exception as e:
+                        _record_dial_failure(e, fail_ip_type=IPTypes.SQL_DATA)
+                        raise
                     if formatted_user != kwargs["user"]:
                         logger.debug(
                             f"['{instance_connection_string}']: Truncated IAM database username from {kwargs['user']} to {formatted_user}"
@@ -675,7 +691,12 @@ class Connector(_TelemetryMixin):
                 ) -> Any:
                     nonlocal used_direct_fallback
                     used_direct_fallback = True
-                    mr.set_database_engine(detect_database_engine_type(db_version))
+                    direct_mr = self._metric_recorder(
+                        conn_name.project,
+                        conn_name.region,
+                        conn_name.instance_name,
+                        database_engine_type=detect_database_engine_type(db_version),
+                    )
                     direct_open_time = time.monotonic()
                     direct_attrs = MetricAttributes(
                         iam_authn=enable_iam_auth,
@@ -684,17 +705,19 @@ class Connector(_TelemetryMixin):
                         connection_part="",
                         attempt_status=CONNECT_SUCCESS,
                     )
-                    mr.record_open_connection(direct_attrs)
-                    mr.record_connect_latencies(
+                    direct_mr.record_open_connection(direct_attrs)
+                    direct_mr.record_connect_latencies(
                         direct_attrs,
                         max(0.0, (direct_open_time - direct_start) * 1000.0),
                     )
-                    mr.record_open_connection_count(direct_attrs)
+                    direct_mr.record_open_connection_count(direct_attrs)
+                    if isinstance(direct_mr, NullMetricRecorder):
+                        return raw_sock
 
                     def _on_direct_close() -> None:
-                        mr.record_closed_connection(direct_attrs)
-                        mr.record_closed_connection_count(direct_attrs)
-                        mr.record_connection_duration(
+                        direct_mr.record_closed_connection(direct_attrs)
+                        direct_mr.record_closed_connection_count(direct_attrs)
+                        direct_mr.record_connection_duration(
                             direct_attrs,
                             max(0.0, time.monotonic() - direct_open_time),
                         )
@@ -703,15 +726,25 @@ class Connector(_TelemetryMixin):
 
                 def _on_direct_fallback_error(
                     err: Exception,
-                    resolved_type: IPTypes,
+                    resolved_type: IPTypes | str,
                     db_version: str,
                     direct_start: float,
+                    is_refresh: bool = False,
                 ) -> None:
                     nonlocal used_direct_fallback
                     used_direct_fallback = True
-                    mr.set_database_engine(detect_database_engine_type(db_version))
+                    direct_mr = self._metric_recorder(
+                        conn_name.project,
+                        conn_name.region,
+                        conn_name.instance_name,
+                        database_engine_type=detect_database_engine_type(db_version),
+                    )
                     _record_dial_failure(
-                        err, fail_ip_type=resolved_type, fail_start=direct_start
+                        err,
+                        fail_ip_type=resolved_type,
+                        fail_start=direct_start,
+                        is_refresh=is_refresh,
+                        recorder=direct_mr,
                     )
 
                 def on_resource_exhausted(err: Exception) -> None:
@@ -800,8 +833,13 @@ class Connector(_TelemetryMixin):
                     await self._remove_cached(str(conn_name), enable_iam_auth)
                     raise
 
-                mr.set_database_engine(
-                    detect_database_engine_type(conn_info.database_version)
+                mr = self._metric_recorder(
+                    conn_name.project,
+                    conn_name.region,
+                    conn_name.instance_name,
+                    database_engine_type=detect_database_engine_type(
+                        conn_info.database_version
+                    ),
                 )
                 try:
                     # validate driver matches intended database engine
@@ -815,9 +853,13 @@ class Connector(_TelemetryMixin):
                 targets = await self._resolve_targets(conn_info, preferred_ips)
                 # format `user` param for automatic IAM database authn
                 if enable_iam_auth:
-                    formatted_user = format_database_user(
-                        conn_info.database_version, kwargs["user"]
-                    )
+                    try:
+                        formatted_user = format_database_user(
+                            conn_info.database_version, kwargs["user"]
+                        )
+                    except Exception as e:
+                        _record_dial_failure(e)
+                        raise
                     if formatted_user != kwargs["user"]:
                         logger.debug(
                             f"['{instance_connection_string}']: Truncated IAM database username from {kwargs['user']} to {formatted_user}"
@@ -894,28 +936,42 @@ class Connector(_TelemetryMixin):
                             raw_sock.close()
                             raise
 
-                        conn_state: list[Any] = [False, 0.0]
+                        conn_state_lock = Lock()
+                        conn_state: dict[str, Any] = {
+                            "opened": False,
+                            "open_time": 0.0,
+                            "closed_early": False,
+                            "close_recorded": False,
+                        }
 
                         def _make_close_cb(
                             rec: MetricRecorderType,
                             attrs: MetricAttributes,
-                            state_box: list[Any],
+                            state_lock: Lock,
+                            state_box: dict[str, Any],
                         ) -> Callable[[], None]:
                             def _on_sync_close() -> None:
-                                if not state_box[0]:
-                                    return
+                                with state_lock:
+                                    if not state_box["opened"]:
+                                        state_box["closed_early"] = True
+                                        return
+                                    if state_box["close_recorded"]:
+                                        return
+                                    state_box["close_recorded"] = True
+                                    opened_at = state_box["open_time"]
                                 rec.record_closed_connection(attrs)
                                 rec.record_closed_connection_count(attrs)
                                 rec.record_connection_duration(
                                     attrs,
-                                    max(0.0, time.monotonic() - state_box[1]),
+                                    max(0.0, time.monotonic() - opened_at),
                                 )
 
                             return _on_sync_close
 
                         if not isinstance(mr, NullMetricRecorder):
                             sync_sock = InstrumentedSocket(
-                                sync_sock, _make_close_cb(mr, ok_attrs, conn_state)
+                                sync_sock,
+                                _make_close_cb(mr, ok_attrs, conn_state_lock, conn_state),
                             )
 
                         if (
@@ -946,14 +1002,26 @@ class Connector(_TelemetryMixin):
                             sync_sock.close()
                             raise
                         conn_open_time = time.monotonic()
-                        conn_state[1] = conn_open_time
-                        conn_state[0] = True
                         mr.record_open_connection(ok_attrs)
                         mr.record_connect_latencies(
                             ok_attrs,
                             max(0.0, (conn_open_time - start_time) * 1000.0),
                         )
                         mr.record_open_connection_count(ok_attrs)
+                        record_early_close = False
+                        with conn_state_lock:
+                            conn_state["open_time"] = conn_open_time
+                            conn_state["opened"] = True
+                            if (
+                                conn_state["closed_early"]
+                                and not conn_state["close_recorded"]
+                            ):
+                                conn_state["close_recorded"] = True
+                                record_early_close = True
+                        if record_early_close:
+                            mr.record_closed_connection(ok_attrs)
+                            mr.record_closed_connection_count(ok_attrs)
+                            mr.record_connection_duration(ok_attrs, 0.0)
                         last_ex = None
                         return conn
                     except Exception as e:  # noqa: BLE001
@@ -1165,6 +1233,9 @@ class Connector(_TelemetryMixin):
             )
 
         add_listener(_on_terminate)
+        is_closed = getattr(conn, "is_closed", None)
+        if callable(is_closed) and is_closed():
+            _on_terminate()
 
     async def close_async(self) -> None:
         """Helper function to cancel the cache's tasks
@@ -1177,9 +1248,9 @@ class Connector(_TelemetryMixin):
         await asyncio.gather(
             *[cache.close() for cache in self._cache.values()],
             *[client.close() for client in list(self._sqldata_clients)],
-            self._shutdown_telemetry(),
             return_exceptions=True,
         )
+        await self._shutdown_telemetry()
 
 
 async def create_async_connector(

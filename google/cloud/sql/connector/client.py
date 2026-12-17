@@ -107,6 +107,34 @@ def _select_primary_dns_name(
     return ""
 
 
+async def _parse_json_and_raise(resp: aiohttp.ClientResponse) -> dict[str, Any]:
+    """Parse response JSON, attach error message/reasons on 4xx/5xx, and raise_for_status."""
+    ret_dict: Any = None
+    error_details: list[dict[str, Any]] = []
+    try:
+        ret_dict = await resp.json()
+        if resp.status >= 400 and isinstance(ret_dict, Mapping):
+            err_obj = ret_dict.get("error", {})
+            if isinstance(err_obj, Mapping):
+                message = err_obj.get("message")
+                if message:
+                    resp.reason = message
+                raw_errors = err_obj.get("errors")
+                if isinstance(raw_errors, list):
+                    error_details = [
+                        dict(e) for e in raw_errors if isinstance(e, Mapping)
+                    ]
+    except Exception:  # noqa: BLE001, S110
+        pass
+    try:
+        resp.raise_for_status()
+    except aiohttp.ClientResponseError as err:
+        if error_details:
+            err.errors = error_details  # type: ignore[attr-defined]
+        raise
+    return ret_dict
+
+
 class CloudSQLClient:
     def __init__(
         self,
@@ -186,19 +214,7 @@ class CloudSQLClient:
         resp = await self._client.get(url, headers=headers)
         if resp.status >= 500:
             resp = await retry_50x(self._client.get, url, headers=headers)
-        # try to get response json for better error message
-        try:
-            ret_dict = await resp.json()
-            if resp.status >= 400:
-                # if detailed error message is in json response, use as error message
-                message = ret_dict.get("error", {}).get("message")
-                if message:
-                    resp.reason = message
-        # skip, raise_for_status will catch all errors in finally block
-        except Exception:  # noqa: BLE001, S110
-            pass
-        finally:
-            resp.raise_for_status()
+        ret_dict = await _parse_json_and_raise(resp)
 
         if ret_dict["region"] != region:
             raise ValueError(
@@ -282,18 +298,7 @@ class CloudSQLClient:
         resp = await self._client.get(url, headers=headers)
         if resp.status >= 500:
             resp = await retry_50x(self._client.get, url, headers=headers)
-        try:
-            ret_dict = await resp.json()
-            if resp.status >= 400:
-                message = ret_dict.get("error", {}).get("message")
-                if message:
-                    resp.reason = message
-        except Exception:  # noqa: BLE001, S110
-            pass
-        finally:
-            resp.raise_for_status()
-
-        return ret_dict
+        return await _parse_json_and_raise(resp)
 
     async def _get_ephemeral(
         self,
@@ -334,19 +339,7 @@ class CloudSQLClient:
         resp = await self._client.post(url, headers=headers, json=data)
         if resp.status >= 500:
             resp = await retry_50x(self._client.post, url, headers=headers, json=data)
-        # try to get response json for better error message
-        try:
-            ret_dict = await resp.json()
-            if resp.status >= 400:
-                # if detailed error message is in json response, use as error message
-                message = ret_dict.get("error", {}).get("message")
-                if message:
-                    resp.reason = message
-        # skip, raise_for_status will catch all errors in finally block
-        except Exception:  # noqa: BLE001, S110
-            pass
-        finally:
-            resp.raise_for_status()
+        ret_dict = await _parse_json_and_raise(resp)
 
         try:
             ephemeral_cert: str = ret_dict["ephemeralCert"]["cert"]
