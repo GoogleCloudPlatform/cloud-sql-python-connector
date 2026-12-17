@@ -214,6 +214,19 @@ class Connector(_TelemetryMixin):
 
             resource_exhausted_cooldown_period (float): Cooldown period in seconds
                 after a ResourceExhausted error. Default: 5.0.
+
+            enable_builtin_metrics (bool | None): Enables or disables built-in
+                client-side Cloud Monitoring metrics export. Defaults to True
+                for the default universe domain and googleapis.com endpoints,
+                and False otherwise.
+
+            application_name (str): Optional application name attached to the
+                built-in metrics monitored resource labels. Default: "".
+
+            compute_platform (str | ComputePlatform | None): Optional compute
+                platform override (e.g. ComputePlatform.GKE, "cloud_run") for
+                built-in metrics. If omitted, detected automatically from
+                environment variables and GCE metadata. Default: None.
         """
         # if refresh_strategy is str, convert to RefreshStrategy enum
         if isinstance(refresh_strategy, str):
@@ -517,7 +530,14 @@ class Connector(_TelemetryMixin):
             ip_type = IPTypes._from_str(ip_type)
 
         if self._enable_builtin_metrics and not self._telemetry_started:
-            await self._loop.run_in_executor(None, self._ensure_telemetry_started)
+            if (
+                self._telemetry_start_future is None
+                or self._telemetry_start_future.done()
+            ):
+                self._telemetry_start_future = self._loop.run_in_executor(
+                    None, self._ensure_telemetry_started
+                )
+            await asyncio.shield(self._telemetry_start_future)
             if self._closed:
                 raise ClosedConnectorError(
                     "Connection attempt failed because the connector has already been closed."
@@ -683,13 +703,16 @@ class Connector(_TelemetryMixin):
                         sql_data_ok_attrs, max(0.0, time.monotonic() - opened_at)
                     )
 
+                direct_lock = Lock()
+                direct_pending: dict[str, Any] | None = None
+
                 def _on_direct_fallback_socket(
                     raw_sock: socket.socket,
                     resolved_type: IPTypes,
                     db_version: str,
                     direct_start: float,
                 ) -> Any:
-                    nonlocal used_direct_fallback
+                    nonlocal used_direct_fallback, direct_pending
                     used_direct_fallback = True
                     direct_mr = self._metric_recorder(
                         conn_name.project,
@@ -697,7 +720,6 @@ class Connector(_TelemetryMixin):
                         conn_name.instance_name,
                         database_engine_type=detect_database_engine_type(db_version),
                     )
-                    direct_open_time = time.monotonic()
                     direct_attrs = MetricAttributes(
                         iam_authn=enable_iam_auth,
                         ip_type=resolved_type,
@@ -705,21 +727,34 @@ class Connector(_TelemetryMixin):
                         connection_part="",
                         attempt_status=CONNECT_SUCCESS,
                     )
-                    direct_mr.record_open_connection(direct_attrs)
-                    direct_mr.record_connect_latencies(
-                        direct_attrs,
-                        max(0.0, (direct_open_time - direct_start) * 1000.0),
-                    )
-                    direct_mr.record_open_connection_count(direct_attrs)
+                    state_box: dict[str, Any] = {
+                        "mr": direct_mr,
+                        "attrs": direct_attrs,
+                        "start": direct_start,
+                        "opened": False,
+                        "open_time": 0.0,
+                        "closed_early": False,
+                        "close_recorded": False,
+                    }
+                    with direct_lock:
+                        direct_pending = state_box
                     if isinstance(direct_mr, NullMetricRecorder):
                         return raw_sock
 
                     def _on_direct_close() -> None:
+                        with direct_lock:
+                            if not state_box["opened"]:
+                                state_box["closed_early"] = True
+                                return
+                            if state_box["close_recorded"]:
+                                return
+                            state_box["close_recorded"] = True
+                            opened_at = state_box["open_time"]
                         direct_mr.record_closed_connection(direct_attrs)
                         direct_mr.record_closed_connection_count(direct_attrs)
                         direct_mr.record_connection_duration(
                             direct_attrs,
-                            max(0.0, time.monotonic() - direct_open_time),
+                            max(0.0, time.monotonic() - opened_at),
                         )
 
                     return InstrumentedSocket(raw_sock, _on_direct_close)
@@ -815,14 +850,51 @@ class Connector(_TelemetryMixin):
                     **kwargs,
                 )
                 try:
-                    return await self._loop.run_in_executor(None, connect_partial)
+                    conn = await self._loop.run_in_executor(None, connect_partial)
                 except Exception as e:
-                    if not used_direct_fallback:
+                    with direct_lock:
+                        pending = direct_pending
+                    if pending is not None:
+                        _record_dial_failure(
+                            e,
+                            fail_ip_type=pending["attrs"].ip_type,
+                            fail_start=pending["start"],
+                            recorder=pending["mr"],
+                        )
+                    elif not used_direct_fallback:
                         _record_sql_data_failure(e)
                     sock.close()
                     if conn_name.domain_name and cache:
                         cache._purge_closed_sockets()
                     raise
+
+                with direct_lock:
+                    pending = direct_pending
+                if pending is not None:
+                    direct_open_time = time.monotonic()
+                    direct_mr = pending["mr"]
+                    direct_attrs = pending["attrs"]
+                    direct_mr.record_open_connection(direct_attrs)
+                    direct_mr.record_connect_latencies(
+                        direct_attrs,
+                        max(0.0, (direct_open_time - pending["start"]) * 1000.0),
+                    )
+                    direct_mr.record_open_connection_count(direct_attrs)
+                    record_early_close = False
+                    with direct_lock:
+                        pending["open_time"] = direct_open_time
+                        pending["opened"] = True
+                        if (
+                            pending["closed_early"]
+                            and not pending["close_recorded"]
+                        ):
+                            pending["close_recorded"] = True
+                            record_early_close = True
+                    if record_early_close:
+                        direct_mr.record_closed_connection(direct_attrs)
+                        direct_mr.record_closed_connection_count(direct_attrs)
+                        direct_mr.record_connection_duration(direct_attrs, 0.0)
+                return conn
             else:
                 try:
                     conn_info = await monitored_cache.connect_info()
@@ -1340,6 +1412,19 @@ async def create_async_connector(
 
         resource_exhausted_cooldown_period (float): Cooldown period in seconds
             after a ResourceExhausted error. Default: 5.0.
+
+        enable_builtin_metrics (bool | None): Enables or disables built-in
+            client-side Cloud Monitoring metrics export. Defaults to True
+            for the default universe domain and googleapis.com endpoints,
+            and False otherwise.
+
+        application_name (str): Optional application name attached to the
+            built-in metrics monitored resource labels. Default: "".
+
+        compute_platform (str | ComputePlatform | None): Optional compute
+            platform override (e.g. ComputePlatform.GKE, "cloud_run") for
+            built-in metrics. If omitted, detected automatically from
+            environment variables and GCE metadata. Default: None.
 
     Returns:
         A Connector instance configured with running event loop.

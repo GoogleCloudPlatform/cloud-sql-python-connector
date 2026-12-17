@@ -18,6 +18,7 @@ import os
 import time
 import uuid
 
+import google.auth
 import pytest
 
 from google.cloud import monitoring_v3
@@ -47,7 +48,13 @@ def test_builtin_metrics_export_to_cloud_monitoring() -> None:
 
     prev_interval_ms = telemetry.DEFAULT_EXPORT_INTERVAL_MS
     telemetry.DEFAULT_EXPORT_INTERVAL_MS = 5_000
-    client = monitoring_v3.MetricServiceClient()
+    creds, _ = google.auth.default()
+    if (
+        getattr(creds, "quota_project_id", None) is not None
+        and hasattr(creds, "with_quota_project")
+    ):
+        creds = creds.with_quota_project(None)
+    client = monitoring_v3.MetricServiceClient(credentials=creds)
     start_ts = int(time.time()) - 60
     found_types: set[str] = set()
     try:

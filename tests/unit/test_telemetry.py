@@ -593,6 +593,8 @@ class TestTelemetryEdgeCasesAndCoverage:
             telemetry._exponential_buckets(1.0, 10.0, 1)
 
         assert is_default_universe_endpoint("http://[::1") is False
+        assert is_default_universe_endpoint("  https://sqladmin.googleapis.com  ") is True
+        assert is_default_universe_endpoint("   ") is True
 
         with pytest.raises(ValueError, match="Incorrect value for compute_platform"):
             telemetry.validate_compute_platform(123)  # type: ignore[arg-type]
@@ -1388,3 +1390,189 @@ class TestTelemetryEdgeCasesAndCoverage:
         assert upgraded is not unknown_rec
         assert upgraded.database_engine == "postgresql"
         real_prov.shutdown(timeout_millis=1000)
+
+    def test_quota_project_strips_local_adc_and_leaves_wif_untouched(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        class _Harness(telemetry._TelemetryMixin):
+            def __init__(self, **kwargs: Any) -> None:
+                self._closed = False
+                self._init_telemetry(**kwargs)
+
+        passed_creds: list[Any] = []
+
+        def _fake_client_ctor(**kwargs: Any) -> _FakeMonitoringClient:
+            passed_creds.append(kwargs["credentials"])
+            return _FakeMonitoringClient()
+
+        monkeypatch.setattr(
+            "google.cloud.monitoring_v3.MetricServiceClient",
+            _fake_client_ctor,
+            raising=False,
+        )
+        monkeypatch.setattr(telemetry, "_query_metadata", lambda _url: None)
+
+        # 1. Local ADC creds WITH quota_project_id -> with_quota_project(None) called
+        stripped_creds = SimpleNamespace(
+            quota_project_id=None, service_account_email="sa@local"
+        )
+        local_creds = MagicMock()
+        local_creds.quota_project_id = "local-adc-proj"
+        local_creds.with_quota_project.return_value = stripped_creds
+
+        monkeypatch.setattr(
+            telemetry.google.auth,
+            "default",
+            lambda scopes=None: (local_creds, "local-adc-proj"),
+        )
+        h_local = _Harness(
+            enable_builtin_metrics=True,
+            application_name="",
+            compute_platform="gke",
+            credentials=None,
+            used_adc=True,
+            universe_domain="googleapis.com",
+            sqladmin_api_endpoint=None,
+            quota_project="explicit-qp",
+            user_agent=None,
+        )
+        h_local._ensure_telemetry_started()
+        local_creds.with_quota_project.assert_called_once_with(None)
+        assert passed_creds[-1] is stripped_creds
+
+        # 2. WIF creds with quota_project_id=None -> with_quota_project NOT called
+        wif_creds = MagicMock()
+        wif_creds.quota_project_id = None
+        wif_creds.service_account_email = None
+        monkeypatch.setattr(
+            telemetry.google.auth,
+            "default",
+            lambda scopes=None: (wif_creds, None),
+        )
+        h_wif = _Harness(
+            enable_builtin_metrics=True,
+            application_name="",
+            compute_platform="gke",
+            credentials=None,
+            used_adc=True,
+            universe_domain="googleapis.com",
+            sqladmin_api_endpoint=None,
+            quota_project="explicit-qp",
+            user_agent=None,
+        )
+        h_wif._ensure_telemetry_started()
+        wif_creds.with_quota_project.assert_not_called()
+        assert passed_creds[-1] is wif_creds
+
+    def test_ensure_telemetry_started_unblocks_waiters_on_base_exception(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        class _Harness(telemetry._TelemetryMixin):
+            def __init__(self, **kwargs: Any) -> None:
+                self._closed = False
+                self._init_telemetry(**kwargs)
+
+        entered = threading.Event()
+        release = threading.Event()
+        created_client = _FakeMonitoringClient()
+
+        monkeypatch.setattr(
+            "google.cloud.monitoring_v3.MetricServiceClient",
+            lambda **_kw: created_client,
+            raising=False,
+        )
+
+        def _boom_metadata(_url: str) -> str | None:
+            entered.set()
+            release.wait(timeout=2.0)
+            raise KeyboardInterrupt("simulated base exception")
+
+        monkeypatch.setattr(telemetry, "_query_metadata", _boom_metadata)
+        h = _Harness(
+            enable_builtin_metrics=True,
+            application_name="",
+            compute_platform=None,
+            credentials=SimpleNamespace(service_account_email="sa@x"),
+            used_adc=False,
+            universe_domain="googleapis.com",
+            sqladmin_api_endpoint=None,
+            quota_project=None,
+            user_agent=None,
+        )
+
+        caught: list[BaseException] = []
+
+        def _worker() -> None:
+            try:
+                h._ensure_telemetry_started()
+            except BaseException as exc:  # noqa: BLE001
+                caught.append(exc)
+
+        t1 = threading.Thread(target=_worker)
+        t2 = threading.Thread(target=h._ensure_telemetry_started)
+        t1.start()
+        assert entered.wait(timeout=2.0)
+        t2.start()
+        time.sleep(0.05)
+        release.set()
+        t1.join(timeout=2.0)
+        t2.join(timeout=2.0)
+        assert not t1.is_alive()
+        assert not t2.is_alive()
+        assert len(caught) == 1
+        assert isinstance(caught[0], KeyboardInterrupt)
+        assert h._telemetry_starting is False
+        assert h._telemetry_start_event.is_set()
+        assert created_client.transport.closed is True
+
+    def test_classify_dial_error_ignores_implicit_stdlib_context(self) -> None:
+        # OSError raised inside an `except KeyError:` block has KeyError as
+        # implicit __context__, NOT __cause__ -> must NOT be classified as user_error.
+        try:
+            try:
+                raise KeyError("internal cache miss")
+            except KeyError:
+                raise OSError("network reset")
+        except OSError as implicit_err:
+            assert classify_dial_error(implicit_err) == (
+                UNKNOWN_VALUE,
+                STATUS_UNKNOWN_ERROR,
+            )
+
+        # Explicit `__cause__` (`from KeyError(...)`) IS classified as user_error.
+        try:
+            try:
+                raise KeyError("bad config")
+            except KeyError as k_err:
+                raise OSError("wrapped") from k_err
+        except OSError as explicit_err:
+            assert classify_dial_error(explicit_err) == (
+                PART_CLIENT_TO_PROXY,
+                STATUS_USER_ERROR,
+            )
+
+    def test_telemetry_provider_gc_unregisters_atexit_handler(self) -> None:
+        unregistered: list[Any] = []
+        with patch.object(
+            telemetry.atexit,
+            "unregister",
+            side_effect=lambda fn: unregistered.append(fn),
+        ):
+            provider = _TelemetryProvider(
+                project_id="p-gc",
+                client_uid="u-gc",
+                application_name="",
+                client_region="unknown",
+                compute_platform="gke",
+                connector_version="1.0",
+                monitoring_client=_FakeMonitoringClient(),
+                export_interval_millis=60_000,
+            )
+            handler = provider._atexit_handler
+            # Shut down the OTel periodic reader thread directly so the provider
+            # object itself is unpinned by its background thread, without calling
+            # provider.shutdown().
+            provider._provider.shutdown(timeout_millis=1000)
+            del provider
+            gc.collect()
+        assert handler in unregistered

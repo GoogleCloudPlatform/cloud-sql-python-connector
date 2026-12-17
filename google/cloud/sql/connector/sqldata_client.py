@@ -564,7 +564,7 @@ class SqlDataClient:
         self._quota_project = quota_project
         self._timeout = timeout
         self._grpc_client: sqladmin_v1beta4.SqlDataServiceClient | None = None
-        self._active_sockets: set[SqlDataSocket] = set()
+        self._active_sockets: weakref.WeakSet[SqlDataSocket] = weakref.WeakSet()
         self._on_close_callbacks: list[Callable[[], None]] = []
 
     async def connect(
@@ -753,8 +753,15 @@ class SqlDataClient:
                     requests=request_queue, metadata=metadata, timeout=self._timeout
                 )
 
+            sock_ref_box: list[weakref.ref[SqlDataSocket] | None] = [None]
+            active_sockets = self._active_sockets
+
             def _handle_sock_close() -> None:
-                self._active_sockets.discard(sock)
+                ref = sock_ref_box[0]
+                if ref is not None:
+                    live_sock = ref()
+                    if live_sock is not None:
+                        active_sockets.discard(live_sock)
                 if on_socket_close is not None:
                     on_socket_close()
 
@@ -770,6 +777,7 @@ class SqlDataClient:
                 on_fallback_error=on_fallback_error,
                 fallback_fn=fallback_fn,
             )
+            sock_ref_box[0] = weakref.ref(sock)
             self._active_sockets.add(sock)
             return sock
 

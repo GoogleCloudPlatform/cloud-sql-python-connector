@@ -1316,3 +1316,42 @@ async def test_sqldata_client_fallback_error_accounting_no_double_count() -> Non
     assert direct_errors[0][3] is False
 
     await client.close()
+
+
+@pytest.mark.asyncio
+async def test_sqldata_client_abandoned_socket_is_gc_collected() -> None:
+    """Verify SqlDataClient does not strongly pin SqlDataSocket via WeakSet or on_close."""
+    creds = MagicMock(spec=Credentials)
+    client = SqlDataClient(endpoint="sqladmin.googleapis.com", credentials=creds)
+
+    mock_grpc_client = MagicMock()
+    mock_stream = MagicMock()
+    mock_stream.__iter__.side_effect = lambda: iter([])
+    mock_grpc_client.transport.stream_sql_data.return_value = mock_stream
+
+    closed_events: list[str] = []
+
+    with patch(
+        "google.cloud.sqladmin_v1beta4.SqlDataServiceClient",
+        return_value=mock_grpc_client,
+    ):
+        sock = await client.connect(
+            instance_connection_name="proj:region:inst",
+            region="region",
+            project="proj",
+            get_conn_info=AsyncMock(),
+            enable_iam_auth=False,
+            on_fallback=MagicMock(),
+            is_fallback_cached=lambda _: False,
+            on_socket_close=lambda: closed_events.append("closed"),
+        )
+        assert isinstance(sock, SqlDataSocket)
+        assert sock in client._active_sockets
+        sock._reader_thread.join(timeout=1.0)
+        # Drop caller reference without calling sock.close()
+        del sock
+        gc.collect()
+
+    assert closed_events == ["closed"]
+    assert len(client._active_sockets) == 0
+    await client.close()

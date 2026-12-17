@@ -138,10 +138,10 @@ def test_default_metrics_gating(fake_credentials: Credentials) -> None:
     assert c_custom_on._enable_builtin_metrics is True
     c_custom_on.close()
 
-    # Custom googleapis.com endpoint -> still enabled by default (matches Go PR #1291).
+    # Custom googleapis.com endpoint -> still enabled by default.
     c_gapi = Connector(
         credentials=fake_credentials,
-        sqladmin_api_endpoint="https://staging-sqladmin.sandbox.googleapis.com",
+        sqladmin_api_endpoint="https://us-central1-sqladmin.googleapis.com",
     )
     assert c_gapi._enable_builtin_metrics is True
     c_gapi.close()
@@ -807,3 +807,129 @@ async def test_close_async_shuts_down_telemetry_after_caches_and_sqldata(
     await connector.close_async()
     assert events[-1] == "telemetry"
     assert set(events[:-1]) == {"cache", "sqldata"}
+
+
+@pytest.mark.asyncio
+async def test_concurrent_connect_async_coalesces_telemetry_start(
+    fake_credentials: Credentials, fake_client: CloudSQLClient
+) -> None:
+    start_calls = 0
+    started_event = threading.Event()
+    release_event = threading.Event()
+
+    async with Connector(
+        credentials=fake_credentials, loop=asyncio.get_running_loop()
+    ) as connector:
+        connector._client = fake_client
+
+        def _slow_start() -> None:
+            nonlocal start_calls
+            start_calls += 1
+            started_event.set()
+            release_event.wait(timeout=2.0)
+            connector._telemetry_started = True
+
+        connector._ensure_telemetry_started = _slow_start  # type: ignore[method-assign]
+
+        async def _attempt() -> None:
+            with pytest.raises(KeyError):
+                await connector.connect_async(
+                    "test-project:test-region:test-instance", "unsupported"
+                )
+
+        tasks = [asyncio.create_task(_attempt()) for _ in range(5)]
+        await asyncio.to_thread(started_event.wait, 2.0)
+        await asyncio.sleep(0.05)
+        release_event.set()
+        await asyncio.gather(*tasks)
+
+    assert start_calls == 1
+
+
+@pytest.mark.asyncio
+async def test_sql_data_direct_fallback_driver_login_failure_and_early_close(
+    fake_credentials: Credentials, fake_client: CloudSQLClient
+) -> None:
+    connect_string = "test-project:test-region:test-instance"
+    rec = _CountingRecorder()
+    async with Connector(
+        credentials=fake_credentials,
+        loop=asyncio.get_running_loop(),
+        ip_type=IPTypes.SQL_DATA,
+    ) as connector:
+        connector._client = fake_client
+        connector._metric_recorders[("test-project", "test-region", "test-instance")] = (
+            rec  # type: ignore[assignment]
+        )
+        fake_grpc_client = MagicMock()
+        fake_grpc_client.transport.stream_sql_data.side_effect = _FakeRpcError(
+            grpc.StatusCode.FAILED_PRECONDITION, "not enabled"
+        )
+        fake_raw = MagicMock()
+        fake_ssl = MagicMock()
+
+        # 1. Driver login fails on direct fallback -> records dial failure, NO bogus open+close!
+        with (
+            patch(
+                "google.cloud.sql.connector.sqldata_client.sqladmin_v1beta4.SqlDataServiceClient",
+                return_value=fake_grpc_client,
+            ),
+            patch("socket.create_connection", return_value=fake_raw),
+            patch(
+                "google.cloud.sql.connector.connection_info.ConnectionInfo.create_ssl_context"
+            ) as mock_ctx_fn,
+            patch(
+                "google.cloud.sql.connector.pg8000.connect",
+                side_effect=RuntimeError("password rejected"),
+            ),
+            pytest.raises(RuntimeError, match="password rejected"),
+        ):
+            mock_ctx = MagicMock()
+            mock_ctx.wrap_socket.return_value = fake_ssl
+            mock_ctx_fn.return_value = mock_ctx
+            await connector.connect_async(
+                connect_string, "pg8000", user="u", password="bad", db="d"
+            )
+
+        assert rec.open_connections == 0
+        assert len(rec.closed_count) == 0
+        assert len(rec.durations) == 0
+        assert len(rec.open_count) == 2  # SQL Data failure + direct login failure
+        assert rec.open_count[0].ip_type == IPTypes.SQL_DATA
+        assert rec.open_count[0].dial_status == "error"
+        assert rec.open_count[1].ip_type == IPTypes.PUBLIC
+        assert rec.open_count[1].dial_status == "error"
+
+        # 2. Cached fallback where socket closes early during driver connect -> open + close both recorded
+        rec2 = _CountingRecorder()
+        connector._metric_recorders[("test-project", "test-region", "test-instance")] = (
+            rec2  # type: ignore[assignment]
+        )
+
+        def _close_early(_ip: str, s: Any, **_kw: Any) -> Any:
+            s.close()
+            s.close()
+            return MagicMock(sock=s)
+
+        with (
+            patch("socket.create_connection", return_value=fake_raw),
+            patch(
+                "google.cloud.sql.connector.connection_info.ConnectionInfo.create_ssl_context"
+            ) as mock_ctx_fn,
+            patch(
+                "google.cloud.sql.connector.pg8000.connect",
+                side_effect=_close_early,
+            ),
+        ):
+            mock_ctx = MagicMock()
+            mock_ctx.wrap_socket.return_value = fake_ssl
+            mock_ctx_fn.return_value = mock_ctx
+            await connector.connect_async(
+                connect_string, "pg8000", user="u", password="ok", db="d"
+            )
+
+        assert rec2.open_connections == 0
+        assert len(rec2.open_count) == 1
+        assert rec2.open_count[0].dial_status == "success"
+        assert len(rec2.closed_count) == 1
+        assert len(rec2.durations) == 1

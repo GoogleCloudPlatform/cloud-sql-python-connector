@@ -220,8 +220,11 @@ def is_default_universe_endpoint(endpoint: str | None) -> bool:
     """Return True if endpoint is unset or targets a googleapis.com host."""
     if not endpoint:
         return True
+    cleaned = endpoint.strip()
+    if not cleaned:
+        return True
     try:
-        parsed = urlparse(endpoint if "://" in endpoint else f"https://{endpoint}")
+        parsed = urlparse(cleaned if "://" in cleaned else f"https://{cleaned}")
         host = (parsed.hostname or "").rstrip(".").lower()
     except ValueError:
         return False
@@ -329,7 +332,7 @@ def detect_client_region(zone_text: str | None = None) -> str:
 
 
 def detect_compute_platform(on_gce: bool | None = None) -> str:
-    """Detect the GCP compute platform, matching Go's env-var priority order."""
+    """Detect the GCP compute platform from environment variables and metadata."""
     try:
         if os.environ.get("KUBERNETES_SERVICE_HOST"):
             return PLATFORM_GKE
@@ -454,10 +457,25 @@ def _has_rate_limit_reason(exc: BaseException) -> bool:
     return False
 
 
+def _iter_explicit_cause_chain(err: BaseException | None) -> list[BaseException]:
+    """Walk only explicit __cause__ and raw_error links (excludes implicit __context__)."""
+    chain: list[BaseException] = []
+    seen: set[int] = set()
+    cur: BaseException | None = err
+    while cur is not None and id(cur) not in seen:
+        seen.add(id(cur))
+        chain.append(cur)
+        nxt = getattr(cur, "raw_error", None)
+        if not isinstance(nxt, BaseException):
+            nxt = cur.__cause__
+        cur = nxt
+    return chain
+
+
 def classify_dial_error(
     err: BaseException | None, *, is_refresh: bool = False
 ) -> tuple[str, str]:
-    """Classify a dial error into (connection_part, status) matching Go PR #1222."""
+    """Classify a dial error into (connection_part, status) for built-in metrics."""
     if err is None:
         return "", CONNECT_SUCCESS
 
@@ -510,13 +528,14 @@ def classify_dial_error(
             return PART_CLIENT_TO_PROXY, STATUS_AUTH_ERROR
 
     # 4. Configuration / user validation errors.
+    # Match connector-specific user errors across the full chain, but restrict
+    # broad stdlib types (ValueError, KeyError, TypeError) to err itself and
+    # explicit __cause__ links so an unrelated implicit __context__ is not
+    # misclassified as a user error.
     for exc in chain:
         if isinstance(
             exc,
             (
-                ValueError,
-                KeyError,
-                TypeError,
                 CloudSQLIPTypeError,
                 IncompatibleDriverError,
                 AutoIAMAuthNotSupported,
@@ -526,6 +545,9 @@ def classify_dial_error(
                 ConnectorLoopError,
             ),
         ):
+            return PART_CLIENT_TO_PROXY, STATUS_USER_ERROR
+    for exc in _iter_explicit_cause_chain(err):
+        if isinstance(exc, (ValueError, KeyError, TypeError)):
             return PART_CLIENT_TO_PROXY, STATUS_USER_ERROR
 
     # 5. DNS lookup errors (check before generic refresh errors so DNS resolution
@@ -1232,6 +1254,7 @@ class _TelemetryProvider:
         self._shut_down = False
         self._shutdown_lock = threading.Lock()
         self._atexit_handler: Callable[[], None] | None = None
+        self._atexit_finalizer: weakref.finalize | None = None
 
         # Explicitly do NOT use Resource.create(), which reads OTEL_SERVICE_NAME
         # and OTEL_RESOURCE_ATTRIBUTES and can run external detectors.
@@ -1303,6 +1326,9 @@ class _TelemetryProvider:
 
             self._atexit_handler = _atexit_shutdown
             atexit.register(_atexit_shutdown)
+            self._atexit_finalizer = weakref.finalize(
+                self, atexit.unregister, _atexit_shutdown
+            )
         except BaseException:
             try:
                 if provider is not None:
@@ -1321,6 +1347,10 @@ class _TelemetryProvider:
             self._shut_down = True
             handler = self._atexit_handler
             self._atexit_handler = None
+            finalizer = self._atexit_finalizer
+            self._atexit_finalizer = None
+        if finalizer is not None:
+            finalizer.detach()
         if handler is not None:
             atexit.unregister(handler)
         self._exporter.set_max_write_timeout_s(max(timeout_millis, 0.0) / 1000.0)
@@ -1538,6 +1568,7 @@ class _TelemetryMixin:
         self._telemetry_started = False
         self._telemetry_starting = False
         self._telemetry_start_event = threading.Event()
+        self._telemetry_start_future: asyncio.Future[None] | None = None
         self._client_uid = ""
         self._client_region = UNKNOWN_VALUE
         self._compute_platform = self._configured_compute_platform or UNKNOWN_VALUE
@@ -1579,68 +1610,87 @@ class _TelemetryMixin:
         client_region = UNKNOWN_VALUE
         compute_platform = self._configured_compute_platform or UNKNOWN_VALUE
         metrics_principal = ""
-        try:
-            if self._enable_builtin_metrics:
-                from google.api_core.client_options import ClientOptions
-                from google.api_core.gapic_v1.client_info import ClientInfo
-                from google.cloud.monitoring_v3 import MetricServiceClient
-
-                creds = self._build_metric_credentials()
-                # Do not pass quota_project_id in ClientOptions: GAPIC calls
-                # credentials.with_quota_project(), which attaches
-                # x-goog-user-project to STS/IAMCredentials impersonation calls
-                # for Workload Identity Federation credentials and fails with
-                # USER_PROJECT_DENIED. Pass x-goog-user-project as per-RPC gRPC
-                # metadata on CreateServiceTimeSeries instead (matching client.py).
-                client_options = ClientOptions(
-                    universe_domain=self._telemetry_universe_domain,
-                )
-                base_ua = f"cloud-sql-python-connector/{_version()}"
-                ua = (
-                    f"{base_ua} {self._telemetry_user_agent}"
-                    if self._telemetry_user_agent
-                    else base_ua
-                )
-                client_info = ClientInfo(user_agent=ua)
-                monitoring_client = MetricServiceClient(
-                    credentials=creds,
-                    client_options=client_options,
-                    client_info=client_info,
-                )
-                # Detect environment labels once off the dial path only when
-                # the Monitoring client succeeded.
-                zone_text = _query_metadata(_METADATA_ZONE_URL)
-                on_gce = zone_text is not None
-                client_region = detect_client_region(zone_text=zone_text)
-                if not self._configured_compute_platform:
-                    compute_platform = detect_compute_platform(on_gce=on_gce)
-                metrics_principal = detect_principal(
-                    creds, used_adc=self._telemetry_used_adc, on_gce=on_gce
-                )
-        except Exception as err:  # noqa: BLE001
-            logger.debug("Built-in metrics exporter failed to initialize: %s", err)
-            if monitoring_client is not None:
-                _close_monitoring_client(monitoring_client)
-            monitoring_client = None
-
+        completed_normally = False
         closed_during_init = False
-        with self._telemetry_lock:
-            if self._telemetry_closed or getattr(self, "_closed", False):
-                closed_during_init = True
-                self._telemetry_started = True
-                self._telemetry_starting = False
-            else:
-                self._client_uid = client_uid
-                self._monitoring_client = monitoring_client
-                self._client_region = client_region
-                self._compute_platform = compute_platform
-                self._metrics_principal = metrics_principal
-                self._telemetry_started = True
-                self._telemetry_starting = False
-            self._telemetry_start_event.set()
+        try:
+            try:
+                if self._enable_builtin_metrics:
+                    from google.api_core.client_options import ClientOptions
+                    from google.api_core.gapic_v1.client_info import ClientInfo
+                    from google.cloud.monitoring_v3 import MetricServiceClient
 
-        if closed_during_init and monitoring_client is not None:
-            _close_monitoring_client(monitoring_client)
+                    creds = self._build_metric_credentials()
+                    # Strip any pre-configured quota_project_id on local ADC
+                    # credentials when Connector.quota_project is set so
+                    # AuthMetadataPlugin does not emit a duplicate
+                    # x-goog-user-project header alongside per-RPC metadata.
+                    # Leaves WIF credentials untouched (quota_project_id is None).
+                    if (
+                        self._telemetry_quota_project
+                        and getattr(creds, "quota_project_id", None) is not None
+                        and hasattr(creds, "with_quota_project")
+                    ):
+                        creds = creds.with_quota_project(None)
+                    # Do not pass quota_project_id in ClientOptions: GAPIC calls
+                    # credentials.with_quota_project(), which attaches
+                    # x-goog-user-project to STS/IAMCredentials impersonation calls
+                    # for Workload Identity Federation credentials and fails with
+                    # USER_PROJECT_DENIED. Pass x-goog-user-project as per-RPC gRPC
+                    # metadata on CreateServiceTimeSeries instead (matching client.py).
+                    client_options = ClientOptions(
+                        universe_domain=self._telemetry_universe_domain,
+                    )
+                    base_ua = f"cloud-sql-python-connector/{_version()}"
+                    ua = (
+                        f"{base_ua} {self._telemetry_user_agent}"
+                        if self._telemetry_user_agent
+                        else base_ua
+                    )
+                    client_info = ClientInfo(user_agent=ua)
+                    monitoring_client = MetricServiceClient(
+                        credentials=creds,
+                        client_options=client_options,
+                        client_info=client_info,
+                    )
+                    # Detect environment labels once off the dial path only when
+                    # the Monitoring client succeeded.
+                    zone_text = _query_metadata(_METADATA_ZONE_URL)
+                    on_gce = zone_text is not None
+                    client_region = detect_client_region(zone_text=zone_text)
+                    if not self._configured_compute_platform:
+                        compute_platform = detect_compute_platform(on_gce=on_gce)
+                    metrics_principal = detect_principal(
+                        creds, used_adc=self._telemetry_used_adc, on_gce=on_gce
+                    )
+            except Exception as err:  # noqa: BLE001
+                logger.debug("Built-in metrics exporter failed to initialize: %s", err)
+                if monitoring_client is not None:
+                    _close_monitoring_client(monitoring_client)
+                monitoring_client = None
+            completed_normally = True
+        finally:
+            with self._telemetry_lock:
+                if (
+                    not completed_normally
+                    or self._telemetry_closed
+                    or getattr(self, "_closed", False)
+                ):
+                    closed_during_init = True
+                    self._telemetry_starting = False
+                    if completed_normally:
+                        self._telemetry_started = True
+                else:
+                    self._client_uid = client_uid
+                    self._monitoring_client = monitoring_client
+                    self._client_region = client_region
+                    self._compute_platform = compute_platform
+                    self._metrics_principal = metrics_principal
+                    self._telemetry_started = True
+                    self._telemetry_starting = False
+                self._telemetry_start_event.set()
+
+            if closed_during_init and monitoring_client is not None:
+                _close_monitoring_client(monitoring_client)
 
     def _start_telemetry(self) -> None:
         self._ensure_telemetry_started()
