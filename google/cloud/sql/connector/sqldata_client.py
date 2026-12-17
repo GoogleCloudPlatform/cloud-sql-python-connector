@@ -155,6 +155,8 @@ class SqlDataSocket(socket.socket):
         on_close: Callable[[], None] | None = None,
         on_success: Callable[[], None] | None = None,
         on_resource_exhausted: Callable[[Exception], None] | None = None,
+        on_initial_error: Callable[[Exception], None] | None = None,
+        on_fallback_error: Callable[[Exception], None] | None = None,
         fallback_fn: Callable[[], socket.socket] | None = None,
     ) -> None:
         super().__init__(socket.AF_INET, socket.SOCK_STREAM)
@@ -165,6 +167,8 @@ class SqlDataSocket(socket.socket):
         self._on_close = on_close
         self._on_success = on_success
         self._on_resource_exhausted = on_resource_exhausted
+        self._on_initial_error = on_initial_error
+        self._on_fallback_error = on_fallback_error
         self._fallback_fn = fallback_fn
 
         self._read_queue: queue.Queue = queue.Queue(maxsize=1024)
@@ -225,6 +229,13 @@ class SqlDataSocket(socket.socket):
                 self._error = e
                 if is_resource_exhausted_error(e) and self._on_resource_exhausted:
                     self._on_resource_exhausted(e)
+                will_fallback = (
+                    not self._first_read_done
+                    and self._fallback_fn is not None
+                    and is_failed_precondition_error(e)
+                )
+                if not self._first_read_done and not will_fallback and self._on_initial_error:
+                    self._on_initial_error(e)
         finally:
             self._read_queue.put(_EOF_SENTINEL)
 
@@ -292,6 +303,8 @@ class SqlDataSocket(socket.socket):
                         "Triggering transparent fallback to direct TLS."
                     )
                     try:
+                        if self._on_fallback_error is not None:
+                            self._on_fallback_error(self._error)
                         self._direct_sock = self._fallback_fn()
                         self._direct_sock.settimeout(self._timeout)
                         if self._write_buffer:
@@ -487,23 +500,38 @@ class SqlDataClient:
         on_success: Callable[[], None] | None = None,
         connect_timeout: float = 30.0,
         on_cn_fallback: Callable[[str, str], None] | None = None,
+        on_initial_error: Callable[[Exception], None] | None = None,
+        on_socket_close: Callable[[], None] | None = None,
+        on_fallback_error: Callable[[Exception], None] | None = None,
+        on_direct_socket: Callable[[socket.socket, IPTypes, str, float], socket.socket]
+        | None = None,
+        on_direct_error: Callable[[Exception, IPTypes, str, float], None] | None = None,
     ) -> socket.socket:
         """Connects via synchronous gRPC and returns a SqlDataSocket or direct TLS fallback socket."""
+        import time
+
         use_fallback = is_fallback_cached(instance_connection_name)
 
-        async def get_direct_socket_sync_factory() -> Callable[[], socket.socket]:
+        async def get_direct_socket_sync_factory(
+            direct_start: float,
+        ) -> Callable[[], socket.socket]:
             conn_info = await get_conn_info()
-            targets: list[str] = []
+            db_version = getattr(conn_info, "database_version", "") or ""
+            target_pairs: list[tuple[str, IPTypes]] = []
             for t in [IPTypes.PRIVATE, IPTypes.PSC, IPTypes.PUBLIC]:
                 try:
-                    targets.extend(conn_info.get_preferred_ips(t))
+                    for ip in conn_info.get_preferred_ips(t):
+                        target_pairs.append((ip, t))
                 except CloudSQLIPTypeError as e:
                     logger.debug(f"IP type {t} not available: {e}")
                     continue
-            if not targets:
-                raise ValueError(
+            if not target_pairs:
+                err = ValueError(
                     "Cannot fallback to direct connection: no IP address available."
                 )
+                if on_direct_error is not None:
+                    on_direct_error(err, IPTypes.PUBLIC, db_version, direct_start)
+                raise err
             ssl_context = (
                 await conn_info.create_ssl_context(
                     enable_iam_auth, on_cn_fallback=on_cn_fallback
@@ -514,7 +542,9 @@ class SqlDataClient:
 
             def create_direct_sock() -> socket.socket:
                 last_ex: Exception | None = None
-                for target_ip in targets:
+                last_ip_type = target_pairs[0][1]
+                for target_ip, resolved_type in target_pairs:
+                    last_ip_type = resolved_type
                     logger.debug(f"Direct TLS connecting to {target_ip}:{SERVER_PROXY_PORT}")
                     try:
                         raw_sock = socket.create_connection(
@@ -531,21 +561,31 @@ class SqlDataClient:
                             raw_sock.close()
                             raise
                         ssl_sock.settimeout(None)
+                        if on_direct_socket is not None:
+                            return on_direct_socket(
+                                ssl_sock, resolved_type, db_version, direct_start
+                            )
                         return ssl_sock
                     except Exception as e:  # noqa: BLE001
                         logger.debug(f"Direct TLS connection to {target_ip} failed: {e}")
                         last_ex = e
                 if last_ex:
+                    if on_direct_error is not None:
+                        on_direct_error(last_ex, last_ip_type, db_version, direct_start)
                     raise last_ex
-                raise ValueError(
+                err = ValueError(
                     "Cannot fallback to direct connection: no IP address available."
                 )
+                if on_direct_error is not None:
+                    on_direct_error(err, last_ip_type, db_version, direct_start)
+                raise err
 
             return create_direct_sock
 
         if use_fallback:
             logger.debug("Using cached fallback direct TLS connection")
-            create_direct = await get_direct_socket_sync_factory()
+            direct_start = time.monotonic()
+            create_direct = await get_direct_socket_sync_factory(direct_start)
             return create_direct()
 
         # Connect synchronous gRPC stream via shared GAPIC client
@@ -577,12 +617,15 @@ class SqlDataClient:
 
         def fallback_fn() -> socket.socket:
             on_fallback(instance_connection_name)
+            direct_start = time.monotonic()
             try:
                 create_direct_sock_fn = asyncio.run_coroutine_threadsafe(
-                    get_direct_socket_sync_factory(), loop
+                    get_direct_socket_sync_factory(direct_start), loop
                 ).result(timeout=connect_timeout)
             except Exception as e:
                 logger.debug(f"Could not prepare direct fallback factory: {e}")
+                if on_direct_error is not None:
+                    on_direct_error(e, IPTypes.PUBLIC, "", direct_start)
                 raise ValueError(
                     "No direct fallback connection factory available."
                 ) from e
@@ -612,14 +655,21 @@ class SqlDataClient:
                     requests=request_queue, metadata=metadata, timeout=self._timeout
                 )
 
+            def _handle_sock_close() -> None:
+                self._active_sockets.discard(sock)
+                if on_socket_close is not None:
+                    on_socket_close()
+
             sock = SqlDataSocket(
                 request_queue=request_queue,
                 response_stream=response_stream,
                 grpc_client=None,
                 timeout=connect_timeout,
-                on_close=lambda: self._active_sockets.discard(sock),
+                on_close=_handle_sock_close,
                 on_success=on_success,
                 on_resource_exhausted=on_resource_exhausted,
+                on_initial_error=on_initial_error,
+                on_fallback_error=on_fallback_error,
                 fallback_fn=fallback_fn,
             )
             self._active_sockets.add(sock)
@@ -641,7 +691,10 @@ class SqlDataClient:
                 "Falling back to direct TLS connection."
             )
             on_fallback(instance_connection_name)
-            create_direct = await get_direct_socket_sync_factory()
+            if on_fallback_error is not None:
+                on_fallback_error(e)
+            direct_start = time.monotonic()
+            create_direct = await get_direct_socket_sync_factory(direct_start)
             return create_direct()
 
     async def close(self) -> None:

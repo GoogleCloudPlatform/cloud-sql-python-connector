@@ -42,6 +42,7 @@ from google.cloud.sql.connector import pytds
 from google.cloud.sql.connector.client import CloudSQLClient
 from google.cloud.sql.connector.connection_info import ConnectionInfo
 from google.cloud.sql.connector.connection_name import ConnectionName
+from google.cloud.sql.connector.enums import ComputePlatform
 from google.cloud.sql.connector.enums import DriverMapping
 from google.cloud.sql.connector.enums import IPTypes
 from google.cloud.sql.connector.enums import RefreshStrategy
@@ -56,6 +57,15 @@ from google.cloud.sql.connector.postgres_connection import PostgresConnection
 from google.cloud.sql.connector.resolver import DefaultResolver
 from google.cloud.sql.connector.resolver import DnsResolver
 from google.cloud.sql.connector.sqldata_client import SqlDataClient
+from google.cloud.sql.connector.telemetry import _TelemetryMixin
+from google.cloud.sql.connector.telemetry import classify_dial_error
+from google.cloud.sql.connector.telemetry import CONNECT_ERROR
+from google.cloud.sql.connector.telemetry import CONNECT_SUCCESS
+from google.cloud.sql.connector.telemetry import detect_database_engine_type
+from google.cloud.sql.connector.telemetry import InstrumentedSocket
+from google.cloud.sql.connector.telemetry import MetricAttributes
+from google.cloud.sql.connector.telemetry import MetricRecorderType
+from google.cloud.sql.connector.telemetry import NullMetricRecorder
 from google.cloud.sql.connector.tls_verify import is_authorized_domain_name
 from google.cloud.sql.connector.tls_verify import log_cn_fallback_warning
 from google.cloud.sql.connector.tls_verify import normalize_dns_name
@@ -115,7 +125,7 @@ def _cooldown_backoff(base_cooldown: float, attempt: int) -> float:
     return base_cooldown * (multi**exp)
 
 
-class Connector:
+class Connector(_TelemetryMixin):
     """Configure and create secure connections to Cloud SQL."""
 
     def __init__(
@@ -135,6 +145,9 @@ class Connector:
         sql_data_endpoint: str | None = None,
         sql_data_stream_timeout: int = 7200,
         resource_exhausted_cooldown_period: float = 5.0,
+        enable_builtin_metrics: bool | None = None,
+        application_name: str = "",
+        compute_platform: str | ComputePlatform | None = None,
     ) -> None:
         """Initializes a Connector instance.
 
@@ -235,6 +248,7 @@ class Connector:
 
         # initialize credentials
         scopes = ["https://www.googleapis.com/auth/sqlservice.admin"]
+        used_adc = credentials is None
         if credentials:
             # verify custom credentials are proper type
             # and atleast base class of google.auth.credentials
@@ -307,6 +321,17 @@ class Connector:
         self._sqldata_client: SqlDataClient | None = None
         self._warned_cn_fallback_keys: set[tuple[str, str]] = set()
         self._warned_cn_fallback_lock = Lock()
+        self._init_telemetry(
+            enable_builtin_metrics=enable_builtin_metrics,
+            application_name=application_name,
+            compute_platform=compute_platform,
+            credentials=credentials if not used_adc else None,
+            used_adc=used_adc,
+            universe_domain=self.universe_domain,
+            sqladmin_api_endpoint=sqladmin_api_endpoint,
+            quota_project=self._quota_project,
+            user_agent=self._user_agent,
+        )
 
     def _warn_cn_fallback_once(
         self, domain_name: str, connection_string: str
@@ -488,7 +513,32 @@ class Connector:
         if isinstance(ip_type, str):
             ip_type = IPTypes._from_str(ip_type)
 
+        start_time = time.monotonic()
         conn_name = await self._resolver.resolve(instance_connection_string)
+        mr = self._metric_recorder(
+            conn_name.project, conn_name.region, conn_name.instance_name
+        )
+
+        def _record_dial_failure(
+            err: BaseException,
+            *,
+            fail_ip_type: IPTypes = ip_type,
+            fail_start: float = start_time,
+            is_refresh: bool = False,
+        ) -> None:
+            part, attempt_status = classify_dial_error(err, is_refresh=is_refresh)
+            fail_attrs = MetricAttributes(
+                iam_authn=enable_iam_auth,
+                ip_type=fail_ip_type,
+                dial_status=CONNECT_ERROR,
+                connection_part=part,
+                attempt_status=attempt_status,
+            )
+            mr.record_connect_latencies(
+                fail_attrs, max(0.0, (time.monotonic() - fail_start) * 1000.0)
+            )
+            mr.record_open_connection_count(fail_attrs)
+
         if ip_type != IPTypes.SQL_DATA:
             monitored_cache = self._get_or_create_cache(
                 conn_name, enable_iam_auth, ip_type
@@ -505,8 +555,10 @@ class Connector:
         # only accept supported database drivers
         try:
             connector: Callable = connect_func[driver]  # type: ignore
-        except KeyError:
-            raise KeyError(f"Driver '{driver}' is not supported.")
+        except KeyError as e:
+            key_err = KeyError(f"Driver '{driver}' is not supported.")
+            _record_dial_failure(key_err)
+            raise key_err from e
         kwargs["timeout"] = kwargs.get("timeout", self._timeout)
 
         # Host and ssl options come from the certificates and metadata, so we don't
@@ -519,9 +571,11 @@ class Connector:
         try:
             if ip_type == IPTypes.SQL_DATA:
                 if driver in ASYNC_DRIVERS:
-                    raise IncompatibleDriverError(
+                    incompat_err = IncompatibleDriverError(
                         f"Driver '{driver}' is not supported with ip_type '{ip_type}'."
                     )
+                    _record_dial_failure(incompat_err)
+                    raise incompat_err
                 state = self._sql_data_conn_state.setdefault(
                     str(conn_name), SqlDataConnState()
                 )
@@ -529,9 +583,11 @@ class Connector:
                     logger.debug(
                         f"['{conn_name}']: SQL Data Service in cooldown until {state.cooldown_until}"
                     )
-                    raise ResourceExhaustedError(
+                    cooldown_err = ResourceExhaustedError(
                         "cooldown active", str(conn_name), state.last_err
                     )
+                    _record_dial_failure(cooldown_err)
+                    raise cooldown_err
 
                 logger.debug(f"['{conn_name}']: Connecting via SQL Data Service tunnel")
                 if enable_iam_auth:
@@ -560,6 +616,104 @@ class Connector:
                 else:
                     sqldata_client = self._sqldata_client
 
+                sql_data_lock = Lock()
+                sql_data_attempt_done = False
+                sql_data_opened = False
+                sql_data_open_time = 0.0
+                sql_data_closed = False
+                used_direct_fallback = False
+                sql_data_ok_attrs = MetricAttributes(
+                    iam_authn=enable_iam_auth,
+                    ip_type=IPTypes.SQL_DATA,
+                    dial_status=CONNECT_SUCCESS,
+                    connection_part="",
+                    attempt_status=CONNECT_SUCCESS,
+                )
+
+                def _record_sql_data_success() -> None:
+                    nonlocal sql_data_attempt_done, sql_data_opened, sql_data_open_time
+                    with sql_data_lock:
+                        if sql_data_attempt_done:
+                            return
+                        sql_data_attempt_done = True
+                        sql_data_opened = True
+                        sql_data_open_time = time.monotonic()
+                    mr.record_open_connection(sql_data_ok_attrs)
+                    mr.record_connect_latencies(
+                        sql_data_ok_attrs,
+                        max(0.0, (sql_data_open_time - start_time) * 1000.0),
+                    )
+                    mr.record_open_connection_count(sql_data_ok_attrs)
+
+                def _record_sql_data_failure(err: Exception) -> None:
+                    nonlocal sql_data_attempt_done
+                    with sql_data_lock:
+                        if sql_data_attempt_done:
+                            return
+                        sql_data_attempt_done = True
+                    _record_dial_failure(err, fail_ip_type=IPTypes.SQL_DATA)
+
+                def _record_sql_data_close() -> None:
+                    nonlocal sql_data_closed
+                    _record_sql_data_success()
+                    with sql_data_lock:
+                        if not sql_data_opened or sql_data_closed:
+                            return
+                        sql_data_closed = True
+                        opened_at = sql_data_open_time
+                    mr.record_closed_connection(sql_data_ok_attrs)
+                    mr.record_closed_connection_count(sql_data_ok_attrs)
+                    mr.record_connection_duration(
+                        sql_data_ok_attrs, max(0.0, time.monotonic() - opened_at)
+                    )
+
+                def _on_direct_fallback_socket(
+                    raw_sock: socket.socket,
+                    resolved_type: IPTypes,
+                    db_version: str,
+                    direct_start: float,
+                ) -> Any:
+                    nonlocal used_direct_fallback
+                    used_direct_fallback = True
+                    mr.set_database_engine(detect_database_engine_type(db_version))
+                    direct_open_time = time.monotonic()
+                    direct_attrs = MetricAttributes(
+                        iam_authn=enable_iam_auth,
+                        ip_type=resolved_type,
+                        dial_status=CONNECT_SUCCESS,
+                        connection_part="",
+                        attempt_status=CONNECT_SUCCESS,
+                    )
+                    mr.record_open_connection(direct_attrs)
+                    mr.record_connect_latencies(
+                        direct_attrs,
+                        max(0.0, (direct_open_time - direct_start) * 1000.0),
+                    )
+                    mr.record_open_connection_count(direct_attrs)
+
+                    def _on_direct_close() -> None:
+                        mr.record_closed_connection(direct_attrs)
+                        mr.record_closed_connection_count(direct_attrs)
+                        mr.record_connection_duration(
+                            direct_attrs,
+                            max(0.0, time.monotonic() - direct_open_time),
+                        )
+
+                    return InstrumentedSocket(raw_sock, _on_direct_close)
+
+                def _on_direct_fallback_error(
+                    err: Exception,
+                    resolved_type: IPTypes,
+                    db_version: str,
+                    direct_start: float,
+                ) -> None:
+                    nonlocal used_direct_fallback
+                    used_direct_fallback = True
+                    mr.set_database_engine(detect_database_engine_type(db_version))
+                    _record_dial_failure(
+                        err, fail_ip_type=resolved_type, fail_start=direct_start
+                    )
+
                 def on_resource_exhausted(err: Exception) -> None:
                     backoff = state.record_exhausted(
                         err, self._resource_exhausted_cooldown_period
@@ -571,6 +725,7 @@ class Connector:
 
                 def on_success() -> None:
                     state.record_success()
+                    _record_sql_data_success()
 
                 def on_fallback(name: str) -> None:
                     state.record_fallback()
@@ -580,26 +735,40 @@ class Connector:
                     return not state.allowed or name in self._sql_data_fallback_cache
 
                 if conn_name.domain_name and not is_fallback_cached(str(conn_name)):
-                    await self._verify_sql_data_domain(conn_name)
+                    try:
+                        await self._verify_sql_data_domain(conn_name)
+                    except Exception as e:
+                        _record_dial_failure(e, fail_ip_type=IPTypes.SQL_DATA)
+                        raise
 
                 # Defer cache creation and connect_info call
                 async def get_conn_info():
                     cache = self._get_or_create_cache(conn_name, enable_iam_auth)
                     return await cache.connect_info()
 
-                sock = await sqldata_client.connect(
-                    instance_connection_name=str(conn_name),
-                    region=conn_name.region,
-                    project=conn_name.project,
-                    get_conn_info=get_conn_info,
-                    enable_iam_auth=enable_iam_auth,
-                    on_fallback=on_fallback,
-                    is_fallback_cached=is_fallback_cached,
-                    on_resource_exhausted=on_resource_exhausted,
-                    on_success=on_success,
-                    connect_timeout=kwargs.get("timeout", self._timeout),
-                    on_cn_fallback=self._warn_cn_fallback_once,
-                )
+                try:
+                    sock = await sqldata_client.connect(
+                        instance_connection_name=str(conn_name),
+                        region=conn_name.region,
+                        project=conn_name.project,
+                        get_conn_info=get_conn_info,
+                        enable_iam_auth=enable_iam_auth,
+                        on_fallback=on_fallback,
+                        is_fallback_cached=is_fallback_cached,
+                        on_resource_exhausted=on_resource_exhausted,
+                        on_success=on_success,
+                        connect_timeout=kwargs.get("timeout", self._timeout),
+                        on_cn_fallback=self._warn_cn_fallback_once,
+                        on_initial_error=_record_sql_data_failure,
+                        on_socket_close=_record_sql_data_close,
+                        on_fallback_error=_record_sql_data_failure,
+                        on_direct_socket=_on_direct_fallback_socket,
+                        on_direct_error=_on_direct_fallback_error,
+                    )
+                except Exception as e:
+                    if not used_direct_fallback:
+                        _record_sql_data_failure(e)
+                    raise
 
                 cache = None
                 if conn_name.domain_name:
@@ -614,7 +783,9 @@ class Connector:
                 )
                 try:
                     return await self._loop.run_in_executor(None, connect_partial)
-                except Exception:
+                except Exception as e:
+                    if not used_direct_fallback:
+                        _record_sql_data_failure(e)
                     sock.close()
                     if conn_name.domain_name and cache:
                         cache._purge_closed_sockets()
@@ -622,12 +793,22 @@ class Connector:
             else:
                 try:
                     conn_info = await monitored_cache.connect_info()
+                except Exception as e:
+                    # with an error from Cloud SQL Admin API call, invalidate
+                    # the cache, record failure, and re-raise the error
+                    _record_dial_failure(e, is_refresh=True)
+                    await self._remove_cached(str(conn_name), enable_iam_auth)
+                    raise
+
+                mr.set_database_engine(
+                    detect_database_engine_type(conn_info.database_version)
+                )
+                try:
                     # validate driver matches intended database engine
                     DriverMapping.validate_engine(driver, conn_info.database_version)
                     preferred_ips = conn_info.get_preferred_ips(ip_type)
-                except Exception:
-                    # with an error from Cloud SQL Admin API call or IP type, invalidate
-                    # the cache and re-raise the error
+                except Exception as e:
+                    _record_dial_failure(e)
                     await self._remove_cached(str(conn_name), enable_iam_auth)
                     raise
 
@@ -643,6 +824,13 @@ class Connector:
                         )
                         kwargs["user"] = formatted_user
 
+                ok_attrs = MetricAttributes(
+                    iam_authn=enable_iam_auth,
+                    ip_type=ip_type,
+                    dial_status=CONNECT_SUCCESS,
+                    connection_part="",
+                    attempt_status=CONNECT_SUCCESS,
+                )
                 last_ex = None
                 for target_ip in targets:
                     logger.debug(f"['{conn_info.conn_name}']: Connecting to {target_ip}:3307")
@@ -670,6 +858,16 @@ class Connector:
                                         str(user),
                                         str(db_name) if db_name else str(user),
                                     )
+                            open_time = time.monotonic()
+                            mr.record_open_connection(ok_attrs)
+                            mr.record_connect_latencies(
+                                ok_attrs,
+                                max(0.0, (open_time - start_time) * 1000.0),
+                            )
+                            mr.record_open_connection_count(ok_attrs)
+                            self._attach_asyncpg_close_hook(
+                                conn, mr, ok_attrs, open_time
+                            )
                             last_ex = None
                             return conn
 
@@ -679,7 +877,12 @@ class Connector:
                             on_cn_fallback=self._warn_cn_fallback_once,
                         )
                         raw_sock = socket.create_connection((target_ip, SERVER_PROXY_PORT))
-                        sync_sock: socket.socket | ssl.SSLSocket | PostgresConnection
+                        sync_sock: (
+                            socket.socket
+                            | ssl.SSLSocket
+                            | PostgresConnection
+                            | InstrumentedSocket
+                        )
                         try:
                             sync_sock = ctx.wrap_socket(
                                 raw_sock,
@@ -690,6 +893,30 @@ class Connector:
                         except Exception:
                             raw_sock.close()
                             raise
+
+                        conn_state: list[Any] = [False, 0.0]
+
+                        def _make_close_cb(
+                            rec: MetricRecorderType,
+                            attrs: MetricAttributes,
+                            state_box: list[Any],
+                        ) -> Callable[[], None]:
+                            def _on_sync_close() -> None:
+                                if not state_box[0]:
+                                    return
+                                rec.record_closed_connection(attrs)
+                                rec.record_closed_connection_count(attrs)
+                                rec.record_connection_duration(
+                                    attrs,
+                                    max(0.0, time.monotonic() - state_box[1]),
+                                )
+
+                            return _on_sync_close
+
+                        if not isinstance(mr, NullMetricRecorder):
+                            sync_sock = InstrumentedSocket(
+                                sync_sock, _make_close_cb(mr, ok_attrs, conn_state)
+                            )
 
                         if (
                             enable_iam_auth
@@ -711,7 +938,22 @@ class Connector:
                             sync_sock,
                             **kwargs,
                         )
-                        conn = await self._loop.run_in_executor(None, connect_partial)
+                        try:
+                            conn = await self._loop.run_in_executor(
+                                None, connect_partial
+                            )
+                        except Exception:
+                            sync_sock.close()
+                            raise
+                        conn_open_time = time.monotonic()
+                        conn_state[1] = conn_open_time
+                        conn_state[0] = True
+                        mr.record_open_connection(ok_attrs)
+                        mr.record_connect_latencies(
+                            ok_attrs,
+                            max(0.0, (conn_open_time - start_time) * 1000.0),
+                        )
+                        mr.record_open_connection_count(ok_attrs)
                         last_ex = None
                         return conn
                     except Exception as e:  # noqa: BLE001
@@ -720,6 +962,7 @@ class Connector:
                         )
                         last_ex = e
                 if last_ex:
+                    _record_dial_failure(last_ex)
                     raise last_ex
 
         except Exception:
@@ -896,6 +1139,33 @@ class Connector:
             time.monotonic() + _SQL_DATA_DOMAIN_CACHE_TTL_SECONDS,
         )
 
+    @staticmethod
+    def _attach_asyncpg_close_hook(
+        conn: Any,
+        mr: MetricRecorderType,
+        attrs: MetricAttributes,
+        open_time: float,
+    ) -> None:
+        add_listener = getattr(conn, "add_termination_listener", None)
+        if not callable(add_listener):
+            return
+        lock = Lock()
+        closed = False
+
+        def _on_terminate(_conn: Any = None) -> None:
+            nonlocal closed
+            with lock:
+                if closed:
+                    return
+                closed = True
+            mr.record_closed_connection(attrs)
+            mr.record_closed_connection_count(attrs)
+            mr.record_connection_duration(
+                attrs, max(0.0, time.monotonic() - open_time)
+            )
+
+        add_listener(_on_terminate)
+
     async def close_async(self) -> None:
         """Helper function to cancel the cache's tasks
         and close aiohttp.ClientSession."""
@@ -907,6 +1177,7 @@ class Connector:
         await asyncio.gather(
             *[cache.close() for cache in self._cache.values()],
             *[client.close() for client in list(self._sqldata_clients)],
+            self._shutdown_telemetry(),
             return_exceptions=True,
         )
 
@@ -927,6 +1198,9 @@ async def create_async_connector(
     sql_data_endpoint: str | None = None,
     sql_data_stream_timeout: int = 7200,
     resource_exhausted_cooldown_period: float = 5.0,
+    enable_builtin_metrics: bool | None = None,
+    application_name: str = "",
+    compute_platform: str | ComputePlatform | None = None,
 ) -> Connector:
     """Helper function to create Connector object for asyncio connections.
 
@@ -1018,4 +1292,7 @@ async def create_async_connector(
         sql_data_endpoint=sql_data_endpoint,
         sql_data_stream_timeout=sql_data_stream_timeout,
         resource_exhausted_cooldown_period=resource_exhausted_cooldown_period,
+        enable_builtin_metrics=enable_builtin_metrics,
+        application_name=application_name,
+        compute_platform=compute_platform,
     )

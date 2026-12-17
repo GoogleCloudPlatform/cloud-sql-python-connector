@@ -96,6 +96,26 @@ def connect_string() -> str:
     return connect_string
 
 
+@pytest.fixture(autouse=True)
+def _isolate_unit_telemetry(
+    request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Keep unit tests from creating real Cloud Monitoring clients or querying metadata."""
+    if "system" in str(request.fspath):
+        return
+
+    def _no_client(*args: object, **kwargs: object) -> None:
+        raise RuntimeError("no Cloud Monitoring client in unit tests")
+
+    monkeypatch.setattr(
+        "google.cloud.monitoring_v3.MetricServiceClient", _no_client, raising=False
+    )
+    monkeypatch.setattr(
+        "google.cloud.sql.connector.telemetry._query_metadata",
+        lambda _url: None,
+    )
+
+
 @pytest.fixture
 def fake_credentials() -> FakeCredentials:
     return FakeCredentials()

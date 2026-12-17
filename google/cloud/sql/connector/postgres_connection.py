@@ -18,7 +18,6 @@ from __future__ import annotations
 
 from collections.abc import Callable
 import socket
-import ssl
 from typing import Any
 
 MAX_PG_STARTUP_PACKET_LEN = 10000
@@ -42,7 +41,7 @@ class PostgresConnection:
 
     def __init__(
         self,
-        sock: socket.socket | ssl.SSLSocket,
+        sock: Any,
         on_startup: Callable[[str, str], None],
     ) -> None:
         self._sock = sock

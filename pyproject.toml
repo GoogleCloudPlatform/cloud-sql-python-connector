@@ -46,7 +46,10 @@ dependencies = [
     "dnspython>=2.0.0",
     "Requests",
     "google-auth>=2.63.3",
+    "google-cloud-monitoring>=2.12",
     "google-cloud-sql>=0.1.1",
+    "opentelemetry-api>=1.30,<2",
+    "opentelemetry-sdk>=1.30,<2",
     # CVE-2026-141413, CVE-2026-141414
     "urllib3>=2.8.1",
 ]
