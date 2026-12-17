@@ -129,14 +129,21 @@ class _FakeTransport:
 class _FakeMonitoringClient:
     def __init__(self, error: Exception | None = None) -> None:
         self.requests: list[Any] = []
+        self.metadata_calls: list[Any] = []
         self.error = error
         self.transport = _FakeTransport()
 
     def common_project_path(self, project: str) -> str:
         return f"projects/{project}"
 
-    def create_service_time_series(self, request: Any, timeout: float | None = None) -> None:
+    def create_service_time_series(
+        self,
+        request: Any,
+        timeout: float | None = None,
+        metadata: Any = None,
+    ) -> None:
         self.requests.append((request, timeout))
+        self.metadata_calls.append(metadata)
         if self.error is not None:
             raise self.error
 
@@ -1168,7 +1175,7 @@ class TestTelemetryEdgeCasesAndCoverage:
         h._ensure_telemetry_started()
         assert len(created_clients) == 1
         client_obj, ctor_kwargs = created_clients[0]
-        assert ctor_kwargs["client_options"].quota_project_id == "qp-1"
+        assert ctor_kwargs["client_options"].quota_project_id is None
         assert ctor_kwargs["client_info"].user_agent.startswith(
             "cloud-sql-python-connector/"
         )
@@ -1187,6 +1194,7 @@ class TestTelemetryEdgeCasesAndCoverage:
         assert rec1.database_engine == UNKNOWN_VALUE
         assert rec2.database_engine == "postgresql"
         assert h._metric_recorder("p1", "us-central1", "inst1") is rec2
+        rec2.record_open_connection_count(MetricAttributes())
 
         # 2b. Calling _get_telemetry_provider directly before _start_telemetry
         h_lazy = _Harness(
@@ -1233,6 +1241,7 @@ class TestTelemetryEdgeCasesAndCoverage:
         # 3. Shutdown flushes and closes client.transport.close()
         await h._shutdown_telemetry()
         assert client_obj.transport.closed is True
+        assert client_obj.metadata_calls == [(("x-goog-user-project", "qp-1"),)]
 
         # 4. Calls after shutdown return Null objects and never restart
         h._ensure_telemetry_started()

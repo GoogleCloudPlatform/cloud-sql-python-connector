@@ -816,6 +816,7 @@ def _system_metrics_exporter_class() -> Any:
             client: Any,
             principal: str = "",
             max_write_timeout_s: float = EXPORT_TIMEOUT_MS / 1000.0,
+            quota_project: str | None = None,
         ) -> None:
             super().__init__()
             self.client = client
@@ -826,6 +827,7 @@ def _system_metrics_exporter_class() -> Any:
                 else f"projects/{project_id}"
             )
             self._principal = principal
+            self._quota_project = quota_project
             self._max_write_timeout_s = max_write_timeout_s
             self._lock = threading.Lock()
             self._exports_in_flight = 0
@@ -1022,12 +1024,17 @@ def _system_metrics_exporter_class() -> Any:
                         "ran out of time writing built-in metrics after "
                         f"{start} of {len(series)} time series"
                     )
+                call_kwargs: dict[str, Any] = {"timeout": timeout_s}
+                if self._quota_project:
+                    call_kwargs["metadata"] = (
+                        ("x-goog-user-project", self._quota_project),
+                    )
                 self.client.create_service_time_series(
                     CreateTimeSeriesRequest(
                         name=self.project_name,
                         time_series=series[start : start + _MAX_BATCH_WRITE],
                     ),
-                    timeout=timeout_s,
+                    **call_kwargs,
                 )
 
         def force_flush(self, timeout_millis: float = EXPORT_TIMEOUT_MS) -> bool:
@@ -1209,6 +1216,7 @@ class _TelemetryProvider:
         monitoring_client: Any,
         principal: str = "",
         export_interval_millis: float | None = None,
+        quota_project: str | None = None,
     ) -> None:
         from opentelemetry.sdk.metrics import MeterProvider
         from opentelemetry.sdk.metrics.export import PeriodicExportingMetricReader
@@ -1232,6 +1240,7 @@ class _TelemetryProvider:
             project_id=project_id,
             client=monitoring_client,
             principal=principal,
+            quota_project=quota_project,
         )
         interval_ms = (
             DEFAULT_EXPORT_INTERVAL_MS
@@ -1357,6 +1366,7 @@ def new_telemetry_provider(
     monitoring_client: Any = None,
     principal: str = "",
     export_interval_millis: float | None = None,
+    quota_project: str | None = None,
 ) -> TelemetryProviderType:
     """Create a _TelemetryProvider, degrading to NullTelemetryProvider on error."""
     if not enabled or monitoring_client is None:
@@ -1372,6 +1382,7 @@ def new_telemetry_provider(
             monitoring_client=monitoring_client,
             principal=principal,
             export_interval_millis=export_interval_millis,
+            quota_project=quota_project,
         )
     except Exception as err:  # noqa: BLE001
         logger.debug("Built-in metrics exporter failed to initialize: %s", err)
@@ -1575,8 +1586,13 @@ class _TelemetryMixin:
                 from google.cloud.monitoring_v3 import MetricServiceClient
 
                 creds = self._build_metric_credentials()
+                # Do not pass quota_project_id in ClientOptions: GAPIC calls
+                # credentials.with_quota_project(), which attaches
+                # x-goog-user-project to STS/IAMCredentials impersonation calls
+                # for Workload Identity Federation credentials and fails with
+                # USER_PROJECT_DENIED. Pass x-goog-user-project as per-RPC gRPC
+                # metadata on CreateServiceTimeSeries instead (matching client.py).
                 client_options = ClientOptions(
-                    quota_project_id=self._telemetry_quota_project,
                     universe_domain=self._telemetry_universe_domain,
                 )
                 base_ua = f"cloud-sql-python-connector/{_version()}"
@@ -1657,6 +1673,7 @@ class _TelemetryMixin:
                 connector_version=_version(),
                 monitoring_client=self._monitoring_client,
                 principal=self._metrics_principal,
+                quota_project=self._telemetry_quota_project,
             )
             self._telemetry_providers[project_id] = provider
             return provider

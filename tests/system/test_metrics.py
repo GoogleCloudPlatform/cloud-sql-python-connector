@@ -18,7 +18,6 @@ import os
 import time
 import uuid
 
-from google.api_core.client_options import ClientOptions
 import pytest
 
 from google.cloud import monitoring_v3
@@ -48,9 +47,7 @@ def test_builtin_metrics_export_to_cloud_monitoring() -> None:
 
     prev_interval_ms = telemetry.DEFAULT_EXPORT_INTERVAL_MS
     telemetry.DEFAULT_EXPORT_INTERVAL_MS = 5_000
-    client = monitoring_v3.MetricServiceClient(
-        client_options=ClientOptions(quota_project_id=quota_project)
-    )
+    client = monitoring_v3.MetricServiceClient()
     start_ts = int(time.time()) - 60
     found_types: set[str] = set()
     try:
@@ -96,7 +93,8 @@ def test_builtin_metrics_export_to_cloud_monitoring() -> None:
                                 "filter": metric_filter,
                                 "interval": interval,
                                 "view": monitoring_v3.ListTimeSeriesRequest.TimeSeriesView.FULL,
-                            }
+                            },
+                            metadata=(("x-goog-user-project", quota_project),),
                         )
                     )
                     if results:
