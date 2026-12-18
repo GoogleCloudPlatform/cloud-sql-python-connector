@@ -32,10 +32,12 @@ from google.cloud.sql.connector import ComputePlatform
 from google.cloud.sql.connector import Connector
 from google.cloud.sql.connector import create_async_connector
 from google.cloud.sql.connector import IPTypes
+from google.cloud.sql.connector import telemetry
 from google.cloud.sql.connector.client import CloudSQLClient
 from google.cloud.sql.connector.exceptions import ClosedConnectorError
 from google.cloud.sql.connector.exceptions import IncompatibleDriverError
 from google.cloud.sql.connector.exceptions import ResourceExhaustedError
+from google.cloud.sql.connector.postgres_connection import PostgresConnection
 from google.cloud.sql.connector.sqldata_client import SqlDataSocket
 from google.cloud.sql.connector.telemetry import InstrumentedSocket
 from google.cloud.sql.connector.telemetry import MetricAttributes
@@ -47,43 +49,80 @@ from google.cloud.sql.connector.telemetry import UNKNOWN_VALUE
 
 
 class _CountingRecorder:
-    def __init__(self) -> None:
-        self.engine = "unknown"
-        self.open_connections = 0
-        self.open_count: list[MetricAttributes] = []
-        self.closed_count: list[MetricAttributes] = []
-        self.latencies: list[tuple[MetricAttributes, float]] = []
-        self.durations: list[tuple[MetricAttributes, float]] = []
+    def __init__(
+        self,
+        engine: str = "unknown",
+        _shared: dict[str, Any] | None = None,
+    ) -> None:
+        self._engine = engine
+        self._shared: dict[str, Any] = (
+            _shared
+            if _shared is not None
+            else {
+                "latest_engine": engine,
+                "open_connections": 0,
+                "open_count": [],
+                "closed_count": [],
+                "latencies": [],
+                "durations": [],
+            }
+        )
+
+    @property
+    def engine(self) -> str:
+        return str(self._shared["latest_engine"])
 
     @property
     def database_engine(self) -> str:
-        return self.engine
+        return self._engine
+
+    @property
+    def open_connections(self) -> int:
+        return int(self._shared["open_connections"])
+
+    @property
+    def open_count(self) -> list[MetricAttributes]:
+        return self._shared["open_count"]
+
+    @property
+    def closed_count(self) -> list[MetricAttributes]:
+        return self._shared["closed_count"]
+
+    @property
+    def latencies(self) -> list[tuple[MetricAttributes, float]]:
+        return self._shared["latencies"]
+
+    @property
+    def durations(self) -> list[tuple[MetricAttributes, float]]:
+        return self._shared["durations"]
 
     def with_database_engine(self, engine: str) -> _CountingRecorder:
-        self.engine = engine
-        return self
+        if not engine or engine == "unknown" or engine == self._engine:
+            return self
+        self._shared["latest_engine"] = engine
+        return _CountingRecorder(engine=engine, _shared=self._shared)
 
     def record_open_connection(self, attrs: MetricAttributes) -> None:
-        self.open_connections += 1
+        self._shared["open_connections"] += 1
 
     def record_closed_connection(self, attrs: MetricAttributes) -> None:
-        self.open_connections -= 1
+        self._shared["open_connections"] -= 1
 
     def record_closed_connection_count(self, attrs: MetricAttributes) -> None:
-        self.closed_count.append(attrs)
+        self._shared["closed_count"].append(attrs)
 
     def record_connect_latencies(
         self, attrs: MetricAttributes, latency_ms: float
     ) -> None:
-        self.latencies.append((attrs, latency_ms))
+        self._shared["latencies"].append((attrs, latency_ms))
 
     def record_connection_duration(
         self, attrs: MetricAttributes, duration_s: float
     ) -> None:
-        self.durations.append((attrs, duration_s))
+        self._shared["durations"].append((attrs, duration_s))
 
     def record_open_connection_count(self, attrs: MetricAttributes) -> None:
-        self.open_count.append(attrs)
+        self._shared["open_count"].append(attrs)
 
 
 class _FakeAsyncpgConn:
@@ -145,6 +184,14 @@ def test_default_metrics_gating(fake_credentials: Credentials) -> None:
     )
     assert c_gapi._enable_builtin_metrics is True
     c_gapi.close()
+
+    # Custom non-googleapis.com sql_data_endpoint -> off by default.
+    c_sd_custom = Connector(
+        credentials=fake_credentials,
+        sql_data_endpoint="custom-sqldata.internal.example",
+    )
+    assert c_sd_custom._enable_builtin_metrics is False
+    c_sd_custom.close()
 
     # Non-default universe -> off by default unless explicitly enabled.
     fake_credentials._universe_domain = "example-universe.com"  # type: ignore[attr-defined]
@@ -933,3 +980,161 @@ async def test_sql_data_direct_fallback_driver_login_failure_and_early_close(
         assert rec2.open_count[0].dial_status == "success"
         assert len(rec2.closed_count) == 1
         assert len(rec2.durations) == 1
+
+
+@pytest.mark.asyncio
+async def test_connect_async_telemetry_init_timeout_fails_open(
+    fake_credentials: Credentials,
+    fake_client: CloudSQLClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify slow telemetry initialization does not block connect_async past timeout."""
+    release = threading.Event()
+    monkeypatch.setattr(telemetry, "TELEMETRY_INIT_WAIT_TIMEOUT_S", 0.05)
+
+    async with Connector(
+        credentials=fake_credentials, loop=asyncio.get_running_loop()
+    ) as connector:
+        connector._client = fake_client
+
+        def _stalled_start() -> None:
+            with connector._telemetry_lock:
+                connector._telemetry_starting = True
+            release.wait(timeout=2.0)
+            with connector._telemetry_lock:
+                connector._telemetry_starting = False
+                connector._telemetry_started = True
+
+        connector._ensure_telemetry_started = _stalled_start  # type: ignore[method-assign]
+        t0 = time.monotonic()
+        with pytest.raises(KeyError):
+            await connector.connect_async(
+                "test-project:test-region:test-instance", "unsupported"
+            )
+        elapsed = time.monotonic() - t0
+        assert elapsed < 0.5
+        release.set()
+
+
+@pytest.mark.asyncio
+async def test_pymysql_pytds_and_postgres_connection_instrumented_socket(
+    fake_credentials: Credentials, fake_client: CloudSQLClient
+) -> None:
+    """Verify pymysql, pytds, and PostgresConnection(InstrumentedSocket) record open/close."""
+    # 1. PostgresConnection wrapping InstrumentedSocket (Auto-IAM Postgres path)
+    pg_conn_str = "test-project:test-region:test-instance"
+    rec_pg = _CountingRecorder()
+    pg_socks: list[Any] = []
+    async with Connector(
+        credentials=fake_credentials, loop=asyncio.get_running_loop()
+    ) as connector:
+        connector._client = fake_client
+        connector._metric_recorders[("test-project", "test-region", "test-instance")] = (
+            rec_pg  # type: ignore[assignment]
+        )
+        fake_raw = MagicMock()
+        fake_ssl = MagicMock()
+        with (
+            patch("socket.create_connection", return_value=fake_raw),
+            patch(
+                "google.cloud.sql.connector.connection_info.ConnectionInfo.create_ssl_context"
+            ) as mock_ctx_fn,
+            patch(
+                "google.cloud.sql.connector.pg8000.connect",
+                side_effect=lambda _ip, s, **_kw: (pg_socks.append(s), MagicMock())[1],
+            ),
+        ):
+            mock_ctx = MagicMock()
+            mock_ctx.wrap_socket.return_value = fake_ssl
+            mock_ctx_fn.return_value = mock_ctx
+            await connector.connect_async(
+                pg_conn_str,
+                "pg8000",
+                enable_iam_auth=True,
+                user="sa@test-project.iam",
+                db="postgres",
+            )
+        assert isinstance(pg_socks[0], PostgresConnection)
+        assert isinstance(pg_socks[0]._sock, InstrumentedSocket)
+        assert rec_pg.open_connections == 1
+        pg_socks[0].close()
+        assert rec_pg.open_connections == 0
+        assert len(rec_pg.closed_count) == 1
+
+    # 2. pytds on SQL Server instance
+    mssql_conn_str = "test-project:test-region:sqlserver-instance"
+    rec_tds = _CountingRecorder()
+    tds_socks: list[Any] = []
+    async with Connector(
+        credentials=fake_credentials, loop=asyncio.get_running_loop()
+    ) as connector:
+        fake_cache = MagicMock()
+        fake_conn_info = MagicMock()
+        fake_conn_info.database_version = "SQLSERVER_2019_STANDARD"
+        fake_conn_info.conn_name = MagicMock(domain_name=None)
+        fake_conn_info.get_preferred_ips.return_value = ["127.0.0.1"]
+        fake_ctx = MagicMock()
+        fake_ctx.wrap_socket.return_value = MagicMock()
+        fake_conn_info.create_ssl_context = AsyncMock(return_value=fake_ctx)
+        fake_cache.connect_info = AsyncMock(return_value=fake_conn_info)
+        fake_cache.close = AsyncMock()
+        connector._metric_recorders[
+            ("test-project", "test-region", "sqlserver-instance")
+        ] = rec_tds  # type: ignore[assignment]
+        with (
+            patch.object(connector, "_get_or_create_cache", return_value=fake_cache),
+            patch("socket.create_connection", return_value=MagicMock()),
+            patch(
+                "google.cloud.sql.connector.pytds.connect",
+                side_effect=lambda _ip, s, **_kw: (tds_socks.append(s), MagicMock())[1],
+            ),
+        ):
+            await connector.connect_async(
+                mssql_conn_str, "pytds", user="sa", password="p", db="d"
+            )
+        assert isinstance(tds_socks[0], InstrumentedSocket)
+        assert rec_tds.engine == "sqlserver"
+        assert rec_tds.open_connections == 1
+        tds_socks[0].close()
+        assert rec_tds.open_connections == 0
+        assert len(rec_tds.closed_count) == 1
+
+    # 3. pymysql on MySQL instance
+    mysql_conn_str = "test-project:test-region:mysql-instance"
+    rec_mysql = _CountingRecorder()
+    mysql_socks: list[Any] = []
+    async with Connector(
+        credentials=fake_credentials, loop=asyncio.get_running_loop()
+    ) as connector:
+        fake_cache = MagicMock()
+        fake_conn_info = MagicMock()
+        fake_conn_info.database_version = "MYSQL_8_0"
+        fake_conn_info.conn_name = MagicMock(domain_name=None)
+        fake_conn_info.get_preferred_ips.return_value = ["127.0.0.1"]
+        fake_ctx = MagicMock()
+        fake_ctx.wrap_socket.return_value = MagicMock()
+        fake_conn_info.create_ssl_context = AsyncMock(return_value=fake_ctx)
+        fake_cache.connect_info = AsyncMock(return_value=fake_conn_info)
+        fake_cache.close = AsyncMock()
+        connector._metric_recorders[
+            ("test-project", "test-region", "mysql-instance")
+        ] = rec_mysql  # type: ignore[assignment]
+        with (
+            patch.object(connector, "_get_or_create_cache", return_value=fake_cache),
+            patch("socket.create_connection", return_value=MagicMock()),
+            patch(
+                "google.cloud.sql.connector.pymysql.connect",
+                side_effect=lambda _ip, s, **_kw: (mysql_socks.append(s), MagicMock())[
+                    1
+                ],
+            ),
+        ):
+            await connector.connect_async(
+                mysql_conn_str, "pymysql", user="u", password="p", db="d"
+            )
+        assert isinstance(mysql_socks[0], InstrumentedSocket)
+        assert rec_mysql.engine == "mysql"
+        assert rec_mysql.open_connections == 1
+        mysql_socks[0].close()
+        assert rec_mysql.open_connections == 0
+        assert len(rec_mysql.closed_count) == 1

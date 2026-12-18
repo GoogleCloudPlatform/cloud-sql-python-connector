@@ -101,7 +101,7 @@ def _isolate_unit_telemetry(
     request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Keep unit tests from creating real Cloud Monitoring clients or querying metadata."""
-    if "system" in str(request.fspath):
+    if "system" in request.path.parts:
         return
 
     def _no_client(*args: object, **kwargs: object) -> None:

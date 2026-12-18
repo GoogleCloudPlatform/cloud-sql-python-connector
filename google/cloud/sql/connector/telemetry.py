@@ -32,7 +32,9 @@ import json
 import logging
 import math
 import os
+import queue
 import random
+import re
 import socket
 import threading
 import time
@@ -45,9 +47,14 @@ import weakref
 import aiohttp
 import dns.exception
 import google.auth
+from google.auth.credentials import with_scopes_if_required
 from google.auth.exceptions import GoogleAuthError
-import grpc
 import requests
+
+try:
+    import grpc
+except ImportError:  # pragma: no cover
+    grpc = None  # type: ignore[assignment]
 
 from google.cloud.sql.connector.enums import ComputePlatform
 from google.cloud.sql.connector.enums import IPTypes
@@ -127,13 +134,21 @@ _INSTANCE_IP_TYPE = "instance_ip_type"
 _CONNECTION_PART = "connection_part"
 _STATUS = "status"
 
+_METRIC_LABEL_KEYS = frozenset(
+    {
+        _INSTANCE_AUTH_TYPE,
+        _INSTANCE_IP_TYPE,
+        _CONNECTION_PART,
+        _STATUS,
+    }
+)
+
 # Label values (all lowercase snake_case).
 UNKNOWN_VALUE = "unknown"
 CONNECT_SUCCESS = "success"
 CONNECT_ERROR = "error"
 
 PART_CLIENT_TO_PROXY = "client_to_proxy"
-PART_PROXY_TO_SERVER = "proxy_to_server"
 
 STATUS_USER_ERROR = "user_error"
 STATUS_AUTH_ERROR = "auth_error"
@@ -148,7 +163,6 @@ PLATFORM_CLOUD_RUN = ComputePlatform.CLOUD_RUN.value
 PLATFORM_APP_ENGINE = ComputePlatform.APP_ENGINE.value
 PLATFORM_CLOUD_FUNCTIONS = ComputePlatform.CLOUD_FUNCTIONS.value
 PLATFORM_GCE = ComputePlatform.GCE.value
-PLATFORM_AI_STUDIO = ComputePlatform.AI_STUDIO.value
 
 ENGINE_MYSQL = "mysql"
 ENGINE_POSTGRESQL = "postgresql"
@@ -161,6 +175,7 @@ DEFAULT_EXPORT_INTERVAL_MS = 60_000
 EXPORT_TIMEOUT_MS = 10_000
 SHUTDOWN_TIMEOUT_MS = 1_500
 TELEMETRY_SHUTDOWN_TIMEOUT_S = 2.0
+TELEMETRY_INIT_WAIT_TIMEOUT_S = 2.5
 METADATA_TIMEOUT_S = 2.0
 
 PERMANENT_EXPORT_ERROR_INITIAL_BACKOFF_S = 600.0  # 10m
@@ -170,15 +185,38 @@ TRANSIENT_EXPORT_ERROR_MAX_BACKOFF_S = 960.0  # 16m
 _BACKOFF_JITTER = 0.2
 
 _MAX_BATCH_WRITE = 200
+_MAX_TRACKED_PROJECTS = 64
 _MAX_METADATA_BYTES = 4096
-_METADATA_ZONE_URL = (
-    "http://metadata.google.internal/computeMetadata/v1/instance/zone"
-)
+# Use link-local IP literal directly to avoid unbounded DNS lookups off-GCP.
+_METADATA_ZONE_URL = "http://169.254.169.254/computeMetadata/v1/instance/zone"
 _METADATA_EMAIL_URL = (
-    "http://metadata.google.internal/computeMetadata/v1/instance/"
+    "http://169.254.169.254/computeMetadata/v1/instance/"
     "service-accounts/default/email"
 )
 _METADATA_HEADERS = {"Metadata-Flavor": "Google"}
+
+_ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;]*[a-zA-Z]")
+_CONTROL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f]")
+_REGION_RE = re.compile(r"^[a-z][a-z0-9-]{0,62}$")
+
+# Lock-free queue for GC-finalized close callbacks so OTel locks are never
+# acquired synchronously inside cyclic garbage collection.
+_GC_CLOSE_QUEUE: queue.SimpleQueue[Callable[[], None]] = queue.SimpleQueue()
+
+
+def enqueue_gc_close_callback(fn: Callable[[], None]) -> None:
+    """Enqueue a GC-finalized close callback to run outside cyclic GC."""
+    _GC_CLOSE_QUEUE.put(fn)
+
+
+def drain_gc_close_callbacks() -> None:
+    """Drain and execute any queued GC-finalized close callbacks safely."""
+    while True:
+        try:
+            fn = _GC_CLOSE_QUEUE.get_nowait()
+        except queue.Empty:
+            return
+        _safe_call(fn)
 
 # Once-per-process guard for permanent export error warnings.
 _permanent_error_lock = threading.Lock()
@@ -217,14 +255,26 @@ def _version() -> str:
 
 
 def is_default_universe_endpoint(endpoint: str | None) -> bool:
-    """Return True if endpoint is unset or targets a googleapis.com host."""
+    """Return True if endpoint is unset or a valid HTTPS googleapis.com host."""
     if not endpoint:
         return True
     cleaned = endpoint.strip()
     if not cleaned:
         return True
+    if any(ord(ch) <= 0x20 or ord(ch) == 0x7F or ch == "\\" for ch in cleaned):
+        return False
     try:
-        parsed = urlparse(cleaned if "://" in cleaned else f"https://{cleaned}")
+        if "://" in cleaned:
+            parsed = urlparse(cleaned)
+            if parsed.scheme.lower() != "https":
+                return False
+        else:
+            parsed = urlparse(f"https://{cleaned}")
+        if parsed.username is not None or parsed.password is not None:
+            return False
+        port = parsed.port
+        if port is not None and port != 443:
+            return False
         host = (parsed.hostname or "").rstrip(".").lower()
     except ValueError:
         return False
@@ -288,14 +338,15 @@ def detect_database_engine_type(db_version: str | None) -> str:
 
 
 def _query_metadata(url: str) -> str | None:
-    """Query the GCE metadata server with a strict timeout; return None on error."""
+    """Query the GCE metadata server with a strict total deadline; return None on error."""
+    deadline = time.monotonic() + METADATA_TIMEOUT_S
     try:
         with requests.Session() as session:
             session.trust_env = False
             with session.get(
                 url,
                 headers=_METADATA_HEADERS,
-                timeout=METADATA_TIMEOUT_S,
+                timeout=(METADATA_TIMEOUT_S, METADATA_TIMEOUT_S),
                 allow_redirects=False,
                 stream=True,
             ) as resp:
@@ -305,6 +356,8 @@ def _query_metadata(url: str) -> str | None:
                 ):
                     chunks = bytearray()
                     for chunk in resp.iter_content(chunk_size=_MAX_METADATA_BYTES):
+                        if time.monotonic() > deadline:
+                            return None
                         if not chunk:
                             continue
                         remaining = _MAX_METADATA_BYTES - len(chunks)
@@ -324,9 +377,10 @@ def detect_client_region(zone_text: str | None = None) -> str:
         if not raw:
             return UNKNOWN_VALUE
         zone = raw.rsplit("/", 1)[-1]
-        if "-" in zone:
-            return zone.rsplit("-", 1)[0].lower()
-        return zone.lower()
+        region = zone.rsplit("-", 1)[0].lower() if "-" in zone else zone.lower()
+        if not _REGION_RE.match(region):
+            return UNKNOWN_VALUE
+        return region
     except Exception:  # noqa: BLE001
         return UNKNOWN_VALUE
 
@@ -399,8 +453,10 @@ def _iter_exception_chain(err: BaseException | None) -> list[BaseException]:
     return chain
 
 
-def _extract_grpc_code(err: BaseException) -> grpc.StatusCode | None:
+def _extract_grpc_code(err: BaseException) -> Any:
     """Extract a grpc.StatusCode from a gRPC or google-api-core exception."""
+    if grpc is None:
+        return None
     for exc in _iter_exception_chain(err):
         if isinstance(exc, grpc.RpcError):
             try:
@@ -584,15 +640,18 @@ class MetricAttributes:
     attempt_status: str = CONNECT_SUCCESS
 
 
-def _single_line(err: BaseException) -> str:
-    return " ".join(str(err).split())
+def _sanitize_log_text(value: Any) -> str:
+    """Strip ANSI escape sequences and control characters for single-line logs."""
+    text = _ANSI_ESCAPE_RE.sub("", str(value))
+    text = _CONTROL_CHAR_RE.sub(" ", text)
+    return " ".join(text.split())
 
 
 def _is_canceled_export(err: BaseException) -> bool:
     for exc in _iter_exception_chain(err):
         if isinstance(exc, asyncio.CancelledError):
             return True
-    return _extract_grpc_code(err) == grpc.StatusCode.CANCELLED
+    return grpc is not None and _extract_grpc_code(err) == grpc.StatusCode.CANCELLED
 
 
 def _is_write_too_frequent_error(err: BaseException) -> bool:
@@ -600,6 +659,8 @@ def _is_write_too_frequent_error(err: BaseException) -> bool:
 
 
 def _is_permanent_export_error(err: BaseException) -> bool:
+    if grpc is None:
+        return False
     code = _extract_grpc_code(err)
     return code in (
         grpc.StatusCode.PERMISSION_DENIED,
@@ -633,7 +694,7 @@ def _extract_error_info(err: BaseException) -> tuple[str, dict[str, str]]:
 
 
 def _is_insufficient_scope_error(err: BaseException) -> bool:
-    if _extract_grpc_code(err) != grpc.StatusCode.PERMISSION_DENIED:
+    if grpc is None or _extract_grpc_code(err) != grpc.StatusCode.PERMISSION_DENIED:
         return False
     reason, _ = _extract_error_info(err)
     if reason == "ACCESS_TOKEN_SCOPE_INSUFFICIENT":
@@ -671,14 +732,22 @@ def _is_universe_domain_error(err: BaseException) -> bool:
 def _remediation_hint(
     err: BaseException, project: str, principal: str
 ) -> str:
-    who = f"principal {principal}" if principal else "the identity used by the connector"
+    safe_project = _sanitize_log_text(project)
+    safe_principal = _sanitize_log_text(principal)
+    who = (
+        f"principal {safe_principal}"
+        if safe_principal
+        else "the identity used by the connector"
+    )
     if _is_insufficient_scope_error(err):
         hint = (
             f"To fix, include the {MONITORING_WRITE_SCOPE} (or cloud-platform) "
             f"scope in the credentials passed to the connector, for {who}."
         )
     elif _is_service_disabled_error(err):
-        billed_project = _service_disabled_project(err, project)
+        billed_project = _sanitize_log_text(
+            _service_disabled_project(err, safe_project)
+        )
         hint = (
             "To fix, enable the Cloud Monitoring API (monitoring.googleapis.com) "
             f"on project {billed_project}."
@@ -690,7 +759,7 @@ def _remediation_hint(
         )
     else:
         hint = (
-            f"To fix, grant roles/monitoring.metricWriter on project {project} "
+            f"To fix, grant roles/monitoring.metricWriter on project {safe_project} "
             f"to {who}."
         )
     return f"{hint} To turn built-in metrics off, pass enable_builtin_metrics=False to Connector()."
@@ -746,6 +815,10 @@ class NullTelemetryProvider:
     def shutdown(self, timeout_millis: float = SHUTDOWN_TIMEOUT_MS) -> bool:
         return True
 
+    def schedule_client_close(self, client: Any) -> bool:
+        """Return True immediately since no exports are in flight."""
+        return True
+
     def create_metric_recorder(
         self,
         project_id: str,
@@ -754,6 +827,17 @@ class NullTelemetryProvider:
         database_engine_type: str = UNKNOWN_VALUE,
     ) -> MetricRecorderType:
         return NullMetricRecorder()
+
+
+@dataclass
+class _ProjectExportState:
+    """Per-project backoff and logging state inside _ServiceTimeSeriesExporter."""
+
+    exported_once: bool = False
+    last_err: str = ""
+    backoff_s: float = 0.0
+    permanent: bool = False
+    suspended_until: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -826,16 +910,17 @@ def _system_metrics_exporter_class() -> Any:
     class _ServiceTimeSeriesExporter(MetricExporter):
         """In-house OTel MetricExporter writing via CreateServiceTimeSeries.
 
-        Strictly fail-open and quiet: swallows all export errors, enforces
-        two-tier jittered exponential backoff, emits at most one single-line
-        warning per process on permanent errors, and never closes the shared
-        MetricServiceClient on shutdown.
+        Strictly fail-open and quiet: groups series by resource_container
+        project (bounded to _MAX_TRACKED_PROJECTS), swallows all export errors,
+        enforces per-project two-tier jittered exponential backoff, emits at
+        most one single-line warning per process on permanent errors, and never
+        closes the shared MetricServiceClient unless deferred by shutdown.
         """
 
         def __init__(
             self,
-            project_id: str,
-            client: Any,
+            project_id: str = "",
+            client: Any = None,
             principal: str = "",
             max_write_timeout_s: float = EXPORT_TIMEOUT_MS / 1000.0,
             quota_project: str | None = None,
@@ -843,21 +928,32 @@ def _system_metrics_exporter_class() -> Any:
             super().__init__()
             self.client = client
             self.project_id = project_id
-            self.project_name = (
-                client.common_project_path(project_id)
-                if hasattr(client, "common_project_path")
-                else f"projects/{project_id}"
-            )
             self._principal = principal
             self._quota_project = quota_project
             self._max_write_timeout_s = max_write_timeout_s
             self._lock = threading.Lock()
             self._exports_in_flight = 0
-            self._exported_once = False
-            self._last_err = ""
-            self._backoff_s = 0.0
-            self._permanent = False
-            self._suspended_until = 0.0
+            self._deferred_close_client: Any = None
+            self._project_states: dict[str, _ProjectExportState] = {}
+            if project_id:
+                self._project_states[project_id] = _ProjectExportState()
+
+        def _project_path(self, project_id: str) -> str:
+            if hasattr(self.client, "common_project_path"):
+                return str(self.client.common_project_path(project_id))
+            return f"projects/{project_id}"
+
+        def _get_or_create_state_locked(
+            self, project_id: str
+        ) -> _ProjectExportState | None:
+            state = self._project_states.get(project_id)
+            if state is not None:
+                return state
+            if len(self._project_states) >= _MAX_TRACKED_PROJECTS:
+                return None
+            state = _ProjectExportState()
+            self._project_states[project_id] = state
+            return state
 
         @property
         def export_in_flight(self) -> bool:
@@ -868,62 +964,102 @@ def _system_metrics_exporter_class() -> Any:
             with self._lock:
                 self._max_write_timeout_s = timeout_s
 
+        def close_client_when_idle(self, client: Any) -> bool:
+            """Schedule client close once in-flight exports finish; return True if idle."""
+            with self._lock:
+                if self._exports_in_flight == 0:
+                    return True
+                self._deferred_close_client = client
+                return False
+
         def export(
             self,
             metrics_data: Any,
             timeout_millis: float = EXPORT_TIMEOUT_MS,
             **kwargs: Any,
         ) -> Any:
+            drain_gc_close_callbacks()
             if metrics_data is None:
                 return MetricExportResult.SUCCESS
             with self._lock:
-                if time.monotonic() < self._suspended_until:
-                    return MetricExportResult.SUCCESS
                 max_write_timeout_s = self._max_write_timeout_s
                 self._exports_in_flight += 1
 
             budget_s = min(max(timeout_millis, 0.0) / 1000.0, max_write_timeout_s)
             deadline = time.monotonic() + budget_s
             try:
-                series = [
-                    ts
-                    for rm in metrics_data.resource_metrics
-                    for sm in rm.scope_metrics
-                    for metric in sm.metrics
-                    for ts in self._to_time_series(metric)
-                ]
-                if not series:
-                    return MetricExportResult.SUCCESS
-                self._write(series, deadline)
-            except Exception as err:  # noqa: BLE001
-                self._handle_export_error(err, deadline)
+                by_project: dict[str, list[TimeSeries]] = {}
+                for rm in metrics_data.resource_metrics:
+                    for sm in rm.scope_metrics:
+                        for metric in sm.metrics:
+                            for ts in self._to_time_series(metric):
+                                proj = (
+                                    ts.resource.labels.get(_RESOURCE_CONTAINER)
+                                    or self.project_id
+                                )
+                                if not proj:
+                                    continue
+                                by_project.setdefault(proj, []).append(ts)
+                for proj, series in by_project.items():
+                    with self._lock:
+                        state = self._get_or_create_state_locked(proj)
+                        if state is None or time.monotonic() < state.suspended_until:
+                            continue
+                    try:
+                        self._write(series, deadline, project_id=proj)
+                    except Exception as err:  # noqa: BLE001
+                        self._handle_export_error(err, deadline, project_id=proj)
+                    else:
+                        self._handle_export_success(project_id=proj)
                 # Always return SUCCESS so OTel's PeriodicExportingMetricReader
                 # never logs noisy tracebacks or invokes the global error handler.
                 return MetricExportResult.SUCCESS
-            else:
-                self._handle_export_success()
+            except Exception as err:  # noqa: BLE001
+                self._handle_export_error(err, deadline, project_id=self.project_id)
                 return MetricExportResult.SUCCESS
             finally:
+                deferred_client: Any = None
                 with self._lock:
                     self._exports_in_flight -= 1
+                    if (
+                        self._exports_in_flight == 0
+                        and self._deferred_close_client is not None
+                    ):
+                        deferred_client = self._deferred_close_client
+                        self._deferred_close_client = None
+                if deferred_client is not None:
+                    _close_monitoring_client(deferred_client)
 
-        def _handle_export_success(self) -> None:
+        def _handle_export_success(self, project_id: str | None = None) -> None:
+            proj = self.project_id if project_id is None else project_id
+            safe_proj = _sanitize_log_text(proj)
             with self._lock:
-                if not self._exported_once:
+                state = self._get_or_create_state_locked(proj)
+                if state is None:
+                    return
+                if not state.exported_once:
                     logger.debug(
                         "[%s] built-in metrics: first export succeeded",
-                        self.project_id,
+                        safe_proj,
                     )
-                    self._exported_once = True
-                if self._last_err:
+                    state.exported_once = True
+                if state.last_err:
                     logger.debug(
                         "[%s] built-in metrics export recovered",
-                        self.project_id,
+                        safe_proj,
                     )
-                    self._last_err = ""
-                self._backoff_s = 0.0
+                    state.last_err = ""
+                state.backoff_s = 0.0
 
-        def _handle_export_error(self, err: BaseException, deadline: float) -> None:
+        def _handle_export_error(
+            self,
+            err: BaseException,
+            deadline: float,
+            project_id: str | None = None,
+        ) -> None:
+            proj = self.project_id if project_id is None else project_id
+            safe_proj = _sanitize_log_text(proj)
+            safe_err = _sanitize_log_text(err)
             if _is_canceled_export(err):
                 return
             if _is_write_too_frequent_error(err):
@@ -931,8 +1067,8 @@ def _system_metrics_exporter_class() -> Any:
                     "[%s] built-in metrics final flush dropped by the Monitoring API: "
                     "it came within the metric's minimum write interval (30s) of the "
                     "previous export; the last partial interval is not recorded: %s",
-                    self.project_id,
-                    err,
+                    safe_proj,
+                    safe_err,
                 )
                 return
 
@@ -941,7 +1077,10 @@ def _system_metrics_exporter_class() -> Any:
             timed_out = (
                 time.monotonic() >= deadline
                 or isinstance(err, TimeoutError)
-                or _extract_grpc_code(err) == grpc.StatusCode.DEADLINE_EXCEEDED
+                or (
+                    grpc is not None
+                    and _extract_grpc_code(err) == grpc.StatusCode.DEADLINE_EXCEEDED
+                )
             )
             permanent = (not timed_out) and _is_permanent_export_error(err)
             initial = (
@@ -956,18 +1095,20 @@ def _system_metrics_exporter_class() -> Any:
             )
 
             with self._lock:
-                if self._permanent != permanent:
-                    self._backoff_s = 0.0
-                    self._permanent = permanent
-                self._backoff_s = _next_backoff(self._backoff_s, initial, max_backoff)
-                self._suspended_until = time.monotonic() + _jitter(self._backoff_s)
-                backoff_s = self._backoff_s
-                msg = str(err)
-                should_debug_log = msg != self._last_err
+                state = self._get_or_create_state_locked(proj)
+                if state is None:
+                    return
+                if state.permanent != permanent:
+                    state.backoff_s = 0.0
+                    state.permanent = permanent
+                state.backoff_s = _next_backoff(state.backoff_s, initial, max_backoff)
+                state.suspended_until = time.monotonic() + _jitter(state.backoff_s)
+                backoff_s = state.backoff_s
+                should_debug_log = safe_err != state.last_err
                 if should_debug_log:
-                    self._last_err = msg
+                    state.last_err = safe_err
 
-            hint = _remediation_hint(err, self.project_id, self._principal)
+            hint = _remediation_hint(err, proj, self._principal)
             if permanent:
                 global _permanent_error_warned
                 emit_warning = False
@@ -980,8 +1121,8 @@ def _system_metrics_exporter_class() -> Any:
                         "cloud-sql-python-connector: built-in metrics export failed for "
                         "project %s: %s. %s Retries back off exponentially up to %.0fs; "
                         "further failures are reported via the debug logger only.",
-                        self.project_id,
-                        _single_line(err),
+                        safe_proj,
+                        safe_err,
                         hint,
                         PERMANENT_EXPORT_ERROR_MAX_BACKOFF_S,
                     )
@@ -990,20 +1131,20 @@ def _system_metrics_exporter_class() -> Any:
                     logger.debug(
                         "[%s] built-in metrics export failed, suspending export "
                         "(backoff %.0fs, max %.0fs): %s. %s",
-                        self.project_id,
+                        safe_proj,
                         backoff_s,
                         max_backoff,
-                        err,
+                        safe_err,
                         hint,
                     )
                 else:
                     logger.debug(
                         "[%s] built-in metrics export failed, retrying with backoff "
                         "(%.0fs, max %.0fs); identical errors will not be logged again: %s",
-                        self.project_id,
+                        safe_proj,
                         backoff_s,
                         max_backoff,
-                        err,
+                        safe_err,
                     )
 
         def _to_time_series(self, metric: Any) -> list[TimeSeries]:
@@ -1019,11 +1160,20 @@ def _system_metrics_exporter_class() -> Any:
                 return []
             series: list[TimeSeries] = []
             for data_point in data.data_points:
-                labels = {k: str(v) for k, v in (data_point.attributes or {}).items()}
+                raw_attrs = data_point.attributes or {}
+                if "otel.metric.overflow" in raw_attrs:
+                    continue
                 resource_labels = {
-                    key: labels.pop(key)
+                    key: str(raw_attrs[key])
                     for key in _RESOURCE_LABEL_KEYS
-                    if key in labels
+                    if key in raw_attrs
+                }
+                if not resource_labels.get(_RESOURCE_ID):
+                    continue
+                labels = {
+                    key: str(raw_attrs[key])
+                    for key in _METRIC_LABEL_KEYS
+                    if key in raw_attrs
                 }
                 series.append(
                     TimeSeries(
@@ -1038,7 +1188,14 @@ def _system_metrics_exporter_class() -> Any:
                 )
             return series
 
-        def _write(self, series: list[TimeSeries], deadline: float) -> None:
+        def _write(
+            self,
+            series: list[TimeSeries],
+            deadline: float,
+            project_id: str | None = None,
+        ) -> None:
+            proj = self.project_id if project_id is None else project_id
+            project_name = self._project_path(proj)
             for start in range(0, len(series), _MAX_BATCH_WRITE):
                 timeout_s = deadline - time.monotonic()
                 if timeout_s <= 0:
@@ -1053,7 +1210,7 @@ def _system_metrics_exporter_class() -> Any:
                     )
                 self.client.create_service_time_series(
                     CreateTimeSeriesRequest(
-                        name=self.project_name,
+                        name=project_name,
                         time_series=series[start : start + _MAX_BATCH_WRITE],
                     ),
                     **call_kwargs,
@@ -1139,6 +1296,7 @@ class _MetricRecorder:
         logger.debug("built-in metrics error in %s: %s", op, err)
 
     def record_open_connection(self, attrs: MetricAttributes) -> None:
+        drain_gc_close_callbacks()
         try:
             self._instruments.open_connections.add(
                 1,
@@ -1225,17 +1383,17 @@ class _MetricRecorder:
 
 
 class _TelemetryProvider:
-    """Owns one OTel MeterProvider and periodic export thread per project."""
+    """Owns one OTel MeterProvider and periodic export thread per Connector."""
 
     def __init__(
         self,
-        project_id: str,
-        client_uid: str,
-        application_name: str,
-        client_region: str,
-        compute_platform: str,
-        connector_version: str,
-        monitoring_client: Any,
+        project_id: str = "",
+        client_uid: str = "",
+        application_name: str = "",
+        client_region: str = UNKNOWN_VALUE,
+        compute_platform: str = UNKNOWN_VALUE,
+        connector_version: str = "",
+        monitoring_client: Any = None,
         principal: str = "",
         export_interval_millis: float | None = None,
         quota_project: str | None = None,
@@ -1292,12 +1450,19 @@ class _TelemetryProvider:
                     ),
                 ),
             ]
-            provider = MeterProvider(
-                resource=resource,
-                metric_readers=[reader],
-                views=views,
-                shutdown_on_exit=False,
-            )
+            provider_kwargs: dict[str, Any] = {
+                "resource": resource,
+                "metric_readers": [reader],
+                "views": views,
+                "shutdown_on_exit": False,
+            }
+            try:
+                from opentelemetry.sdk.metrics import AlwaysOffExemplarFilter
+
+                provider_kwargs["exemplar_filter"] = AlwaysOffExemplarFilter()
+            except ImportError:  # pragma: no cover
+                pass
+            provider = MeterProvider(**provider_kwargs)
             self._provider = provider
             meter = self._provider.get_meter(_METER_NAME, version=connector_version)
             self._instruments = _Instruments(
@@ -1329,6 +1494,9 @@ class _TelemetryProvider:
             self._atexit_finalizer = weakref.finalize(
                 self, atexit.unregister, _atexit_shutdown
             )
+            # Do not run this finalizer during interpreter exit (it would
+            # unregister _atexit_shutdown before Python flushes metrics).
+            self._atexit_finalizer.atexit = False
         except BaseException:
             try:
                 if provider is not None:
@@ -1336,7 +1504,10 @@ class _TelemetryProvider:
                 else:
                     reader.shutdown()
             except Exception as err:  # noqa: BLE001
-                logger.debug("Built-in metrics failed to clean up: %s", err)
+                logger.debug(
+                    "Built-in metrics failed to clean up: %s",
+                    _sanitize_log_text(err),
+                )
             raise
 
     def shutdown(self, timeout_millis: float = SHUTDOWN_TIMEOUT_MS) -> bool:
@@ -1353,12 +1524,20 @@ class _TelemetryProvider:
             finalizer.detach()
         if handler is not None:
             atexit.unregister(handler)
+        drain_gc_close_callbacks()
         self._exporter.set_max_write_timeout_s(max(timeout_millis, 0.0) / 1000.0)
         try:
             self._provider.shutdown(timeout_millis=timeout_millis)
         except Exception as err:  # noqa: BLE001
-            logger.debug("Built-in metrics provider shutdown failed: %s", err)
+            logger.debug(
+                "Built-in metrics provider shutdown failed: %s",
+                _sanitize_log_text(err),
+            )
         return not self._exporter.export_in_flight
+
+    def schedule_client_close(self, client: Any) -> bool:
+        """Close client after in-flight exports complete; return True if idle now."""
+        return bool(self._exporter.close_client_when_idle(client))
 
     def create_metric_recorder(
         self,
@@ -1423,13 +1602,15 @@ class InstrumentedSocket:
     """Wraps a synchronous socket to invoke an idempotent close callback once."""
 
     def __init__(self, sock: Any, on_close: Callable[[], None]) -> None:
+        """Wrap sock and invoke on_close once on explicit close or GC drain."""
         self._sock = sock
         self._on_close = on_close
         self._lock = threading.Lock()
         self._closed = False
-        self._finalizer = weakref.finalize(self, _safe_call, on_close)
+        self._finalizer = weakref.finalize(self, enqueue_gc_close_callback, on_close)
 
     def _fire_close(self) -> None:
+        """Mark the socket closed and run on_close at most once."""
         with self._lock:
             if self._closed:
                 return
@@ -1496,10 +1677,13 @@ class InstrumentedSocket:
 
 
 def _safe_call(fn: Callable[[], None]) -> None:
+    """Invoke a callback while swallowing and debug-logging any exception."""
     try:
         fn()
     except Exception as err:  # noqa: BLE001
-        logger.debug("Built-in metrics close callback failed: %s", err)
+        logger.debug(
+            "Built-in metrics close callback failed: %s", _sanitize_log_text(err)
+        )
 
 
 def _close_monitoring_client(client: Any) -> None:
@@ -1511,7 +1695,9 @@ def _close_monitoring_client(client: Any) -> None:
         elif hasattr(client, "close"):
             client.close()
     except Exception as err:  # noqa: BLE001
-        logger.debug("Monitoring client failed to close cleanly: %s", err)
+        logger.debug(
+            "Monitoring client failed to close cleanly: %s", _sanitize_log_text(err)
+        )
 
 
 class _TelemetryMixin:
@@ -1528,6 +1714,7 @@ class _TelemetryMixin:
         sqladmin_api_endpoint: str | None,
         quota_project: str | None,
         user_agent: str | None,
+        sql_data_endpoint: str | None = None,
     ) -> None:
         # Validate compute_platform eagerly so invalid values fail fast.
         self._configured_compute_platform: str = validate_compute_platform(
@@ -1549,7 +1736,7 @@ class _TelemetryMixin:
                 logger.debug(
                     "built-in metrics are off by default in universe %r; "
                     "pass enable_builtin_metrics=True to enable them",
-                    universe_domain,
+                    _sanitize_log_text(universe_domain),
                 )
                 enabled = False
             elif sqladmin_api_endpoint and not is_default_universe_endpoint(
@@ -1558,7 +1745,16 @@ class _TelemetryMixin:
                 logger.debug(
                     "built-in metrics are off by default for custom admin API "
                     "endpoint %r; pass enable_builtin_metrics=True to enable them",
-                    sqladmin_api_endpoint,
+                    _sanitize_log_text(sqladmin_api_endpoint),
+                )
+                enabled = False
+            elif sql_data_endpoint and not is_default_universe_endpoint(
+                sql_data_endpoint
+            ):
+                logger.debug(
+                    "built-in metrics are off by default for custom SQL Data "
+                    "endpoint %r; pass enable_builtin_metrics=True to enable them",
+                    _sanitize_log_text(sql_data_endpoint),
                 )
                 enabled = False
 
@@ -1567,13 +1763,13 @@ class _TelemetryMixin:
         self._telemetry_closed = False
         self._telemetry_started = False
         self._telemetry_starting = False
-        self._telemetry_start_event = threading.Event()
+        self._telemetry_start_event: threading.Event | None = None
         self._telemetry_start_future: asyncio.Future[None] | None = None
         self._client_uid = ""
         self._client_region = UNKNOWN_VALUE
         self._compute_platform = self._configured_compute_platform or UNKNOWN_VALUE
         self._metrics_principal = ""
-        self._telemetry_providers: dict[str, TelemetryProviderType] = {}
+        self._telemetry_provider: TelemetryProviderType | None = None
         self._metric_recorders: dict[tuple[str, str, str], MetricRecorderType] = {}
         self._monitoring_client: Any = None
 
@@ -1581,7 +1777,12 @@ class _TelemetryMixin:
         if self._telemetry_used_adc:
             creds, _ = google.auth.default(scopes=[MONITORING_WRITE_SCOPE])
             return creds
-        return self._telemetry_caller_credentials
+        if self._telemetry_caller_credentials is not None:
+            return with_scopes_if_required(
+                self._telemetry_caller_credentials,
+                scopes=[MONITORING_WRITE_SCOPE],
+            )
+        return None
 
     def _ensure_telemetry_started(self) -> None:
         """Lazily initialize client_uid, environment labels, and Monitoring client.
@@ -1599,6 +1800,7 @@ class _TelemetryMixin:
                 wait_event: threading.Event | None = self._telemetry_start_event
             else:
                 self._telemetry_starting = True
+                self._telemetry_start_event = threading.Event()
                 wait_event = None
 
         if wait_event is not None:
@@ -1620,50 +1822,68 @@ class _TelemetryMixin:
                     from google.cloud.monitoring_v3 import MetricServiceClient
 
                     creds = self._build_metric_credentials()
-                    # Strip any pre-configured quota_project_id on local ADC
-                    # credentials when Connector.quota_project is set so
-                    # AuthMetadataPlugin does not emit a duplicate
-                    # x-goog-user-project header alongside per-RPC metadata.
-                    # Leaves WIF credentials untouched (quota_project_id is None).
+                    creds_universe = getattr(
+                        creds, "universe_domain", _DEFAULT_UNIVERSE_DOMAIN
+                    )
                     if (
-                        self._telemetry_quota_project
-                        and getattr(creds, "quota_project_id", None) is not None
-                        and hasattr(creds, "with_quota_project")
+                        isinstance(creds_universe, str)
+                        and creds_universe.strip().lower()
+                        != self._telemetry_universe_domain.strip().lower()
                     ):
-                        creds = creds.with_quota_project(None)
-                    # Do not pass quota_project_id in ClientOptions: GAPIC calls
-                    # credentials.with_quota_project(), which attaches
-                    # x-goog-user-project to STS/IAMCredentials impersonation calls
-                    # for Workload Identity Federation credentials and fails with
-                    # USER_PROJECT_DENIED. Pass x-goog-user-project as per-RPC gRPC
-                    # metadata on CreateServiceTimeSeries instead (matching client.py).
-                    client_options = ClientOptions(
-                        universe_domain=self._telemetry_universe_domain,
-                    )
-                    base_ua = f"cloud-sql-python-connector/{_version()}"
-                    ua = (
-                        f"{base_ua} {self._telemetry_user_agent}"
-                        if self._telemetry_user_agent
-                        else base_ua
-                    )
-                    client_info = ClientInfo(user_agent=ua)
-                    monitoring_client = MetricServiceClient(
-                        credentials=creds,
-                        client_options=client_options,
-                        client_info=client_info,
-                    )
-                    # Detect environment labels once off the dial path only when
-                    # the Monitoring client succeeded.
-                    zone_text = _query_metadata(_METADATA_ZONE_URL)
-                    on_gce = zone_text is not None
-                    client_region = detect_client_region(zone_text=zone_text)
-                    if not self._configured_compute_platform:
-                        compute_platform = detect_compute_platform(on_gce=on_gce)
-                    metrics_principal = detect_principal(
-                        creds, used_adc=self._telemetry_used_adc, on_gce=on_gce
-                    )
+                        logger.debug(
+                            "Built-in metrics disabled: credential universe domain %r "
+                            "does not match connector universe domain %r",
+                            _sanitize_log_text(creds_universe),
+                            _sanitize_log_text(self._telemetry_universe_domain),
+                        )
+                    else:
+                        # Strip any pre-configured quota_project_id on local ADC
+                        # credentials when Connector.quota_project is set so
+                        # AuthMetadataPlugin does not emit a duplicate
+                        # x-goog-user-project header alongside per-RPC metadata.
+                        # Leaves WIF credentials untouched (quota_project_id is None).
+                        if (
+                            self._telemetry_quota_project
+                            and getattr(creds, "quota_project_id", None) is not None
+                            and hasattr(creds, "with_quota_project")
+                        ):
+                            creds = creds.with_quota_project(None)
+                        # Do not pass quota_project_id in ClientOptions: GAPIC calls
+                        # credentials.with_quota_project(), which attaches
+                        # x-goog-user-project to STS/IAMCredentials impersonation calls
+                        # for Workload Identity Federation credentials and fails with
+                        # USER_PROJECT_DENIED. Pass x-goog-user-project as per-RPC gRPC
+                        # metadata on CreateServiceTimeSeries instead (matching client.py).
+                        client_options = ClientOptions(
+                            universe_domain=self._telemetry_universe_domain,
+                        )
+                        base_ua = f"cloud-sql-python-connector/{_version()}"
+                        ua = (
+                            f"{base_ua} {self._telemetry_user_agent}"
+                            if self._telemetry_user_agent
+                            else base_ua
+                        )
+                        client_info = ClientInfo(user_agent=ua)
+                        monitoring_client = MetricServiceClient(
+                            credentials=creds,
+                            client_options=client_options,
+                            client_info=client_info,
+                        )
+                        # Detect environment labels once off the dial path only when
+                        # the Monitoring client succeeded.
+                        zone_text = _query_metadata(_METADATA_ZONE_URL)
+                        on_gce = zone_text is not None
+                        client_region = detect_client_region(zone_text=zone_text)
+                        if not self._configured_compute_platform:
+                            compute_platform = detect_compute_platform(on_gce=on_gce)
+                        metrics_principal = detect_principal(
+                            creds, used_adc=self._telemetry_used_adc, on_gce=on_gce
+                        )
             except Exception as err:  # noqa: BLE001
-                logger.debug("Built-in metrics exporter failed to initialize: %s", err)
+                logger.debug(
+                    "Built-in metrics exporter failed to initialize: %s",
+                    _sanitize_log_text(err),
+                )
                 if monitoring_client is not None:
                     _close_monitoring_client(monitoring_client)
                 monitoring_client = None
@@ -1687,21 +1907,24 @@ class _TelemetryMixin:
                     self._metrics_principal = metrics_principal
                     self._telemetry_started = True
                     self._telemetry_starting = False
-                self._telemetry_start_event.set()
+                start_event = self._telemetry_start_event
+                self._telemetry_start_event = None
+                if start_event is not None:
+                    start_event.set()
 
             if closed_during_init and monitoring_client is not None:
                 _close_monitoring_client(monitoring_client)
 
-    def _start_telemetry(self) -> None:
-        self._ensure_telemetry_started()
-
-    def _get_telemetry_provider(self, project_id: str) -> TelemetryProviderType:
+    def _get_telemetry_provider(self) -> TelemetryProviderType:
         with self._telemetry_lock:
             if self._telemetry_closed or getattr(self, "_closed", False):
                 return NullTelemetryProvider()
-            provider = self._telemetry_providers.get(project_id)
-            if provider is not None:
-                return provider
+            if self._telemetry_provider is not None:
+                return self._telemetry_provider
+            if self._telemetry_starting:
+                # Initialization is still in flight on a background executor
+                # thread; fail open rather than blocking the caller.
+                return NullTelemetryProvider()
             need_start = not self._telemetry_started
 
         if need_start:
@@ -1710,12 +1933,11 @@ class _TelemetryMixin:
         with self._telemetry_lock:
             if self._telemetry_closed or getattr(self, "_closed", False):
                 return NullTelemetryProvider()
-            provider = self._telemetry_providers.get(project_id)
-            if provider is not None:
-                return provider
+            if self._telemetry_provider is not None:
+                return self._telemetry_provider
             provider = new_telemetry_provider(
                 enabled=self._enable_builtin_metrics,
-                project_id=project_id,
+                project_id="",
                 client_uid=self._client_uid,
                 application_name=self._application_name,
                 client_region=self._client_region,
@@ -1725,7 +1947,7 @@ class _TelemetryMixin:
                 principal=self._metrics_principal,
                 quota_project=self._telemetry_quota_project,
             )
-            self._telemetry_providers[project_id] = provider
+            self._telemetry_provider = provider
             return provider
 
     def _metric_recorder(
@@ -1735,6 +1957,7 @@ class _TelemetryMixin:
         instance_name: str,
         database_engine_type: str = UNKNOWN_VALUE,
     ) -> MetricRecorderType:
+        drain_gc_close_callbacks()
         if not self._enable_builtin_metrics:
             return NullMetricRecorder()
         key = (project_id, region, instance_name)
@@ -1752,7 +1975,9 @@ class _TelemetryMixin:
                     self._metric_recorders[key] = recorder
                 return recorder
 
-        provider = self._get_telemetry_provider(project_id)
+        provider = self._get_telemetry_provider()
+        if isinstance(provider, NullTelemetryProvider):
+            return NullMetricRecorder()
 
         with self._telemetry_lock:
             if self._telemetry_closed or getattr(self, "_closed", False):
@@ -1777,41 +2002,41 @@ class _TelemetryMixin:
             return recorder
 
     async def _shutdown_telemetry(self) -> None:
+        drain_gc_close_callbacks()
         with self._telemetry_lock:
             self._telemetry_closed = True
-            providers = list(self._telemetry_providers.values())
-            self._telemetry_providers.clear()
+            provider = self._telemetry_provider
+            self._telemetry_provider = None
             self._metric_recorders.clear()
             client = self._monitoring_client
             self._monitoring_client = None
 
         flushed = True
-        if providers:
+        if provider is not None:
             loop = asyncio.get_running_loop()
             try:
-                results = await asyncio.wait_for(
-                    asyncio.gather(
-                        *[
-                            loop.run_in_executor(None, provider.shutdown)
-                            for provider in providers
-                        ],
-                        return_exceptions=True,
-                    ),
+                result = await asyncio.wait_for(
+                    loop.run_in_executor(None, provider.shutdown),
                     timeout=TELEMETRY_SHUTDOWN_TIMEOUT_S,
                 )
             except TimeoutError as err:
                 flushed = False
-                logger.debug("Built-in metrics failed to shut down cleanly: %s", err)
+                logger.debug(
+                    "Built-in metrics failed to shut down cleanly: %s",
+                    _sanitize_log_text(err),
+                )
+            except Exception as err:  # noqa: BLE001
+                logger.debug(
+                    "Built-in metrics failed to shut down cleanly: %s",
+                    _sanitize_log_text(err),
+                )
             else:
-                for result in results:
-                    if isinstance(result, BaseException):
-                        logger.debug(
-                            "Built-in metrics failed to shut down cleanly: %s", result
-                        )
-                    elif result is False:
-                        flushed = False
-                        logger.debug(
-                            "Built-in metrics gave up on a write still in flight"
-                        )
-        if client is not None and flushed:
+                if result is False:
+                    flushed = False
+                    logger.debug(
+                        "Built-in metrics gave up on a write still in flight"
+                    )
+        if client is not None and (
+            flushed or provider is None or provider.schedule_client_close(client)
+        ):
             _close_monitoring_client(client)

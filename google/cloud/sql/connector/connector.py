@@ -39,6 +39,7 @@ from google.cloud.sql.connector import pg8000
 from google.cloud.sql.connector import psycopg
 from google.cloud.sql.connector import pymysql
 from google.cloud.sql.connector import pytds
+from google.cloud.sql.connector import telemetry
 from google.cloud.sql.connector.client import CloudSQLClient
 from google.cloud.sql.connector.connection_info import ConnectionInfo
 from google.cloud.sql.connector.connection_name import ConnectionName
@@ -218,7 +219,9 @@ class Connector(_TelemetryMixin):
             enable_builtin_metrics (bool | None): Enables or disables built-in
                 client-side Cloud Monitoring metrics export. Defaults to True
                 for the default universe domain and googleapis.com endpoints,
-                and False otherwise.
+                and False otherwise. Connection attempts and latencies are
+                measured across full connection establishment (including
+                database driver login).
 
             application_name (str): Optional application name attached to the
                 built-in metrics monitored resource labels. Default: "".
@@ -345,6 +348,7 @@ class Connector(_TelemetryMixin):
             used_adc=used_adc,
             universe_domain=self.universe_domain,
             sqladmin_api_endpoint=sqladmin_api_endpoint,
+            sql_data_endpoint=sql_data_endpoint,
             quota_project=self._quota_project,
             user_agent=self._user_agent,
         )
@@ -537,7 +541,20 @@ class Connector(_TelemetryMixin):
                 self._telemetry_start_future = self._loop.run_in_executor(
                     None, self._ensure_telemetry_started
                 )
-            await asyncio.shield(self._telemetry_start_future)
+            wait_timeout = min(
+                float(self._timeout), telemetry.TELEMETRY_INIT_WAIT_TIMEOUT_S
+            )
+            try:
+                await asyncio.wait_for(
+                    asyncio.shield(self._telemetry_start_future),
+                    timeout=wait_timeout,
+                )
+            except TimeoutError:
+                logger.debug(
+                    "Built-in metrics initialization timed out after %.2fs; "
+                    "proceeding without blocking connection",
+                    wait_timeout,
+                )
             if self._closed:
                 raise ClosedConnectorError(
                     "Connection attempt failed because the connector has already been closed."

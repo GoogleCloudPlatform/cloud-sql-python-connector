@@ -18,6 +18,7 @@ import asyncio
 import gc
 import queue
 import socket
+import threading
 import time
 from typing import Any
 from unittest.mock import AsyncMock
@@ -37,6 +38,7 @@ from google.cloud.sql.connector.sqldata_client import _RequestQueue
 from google.cloud.sql.connector.sqldata_client import is_resource_exhausted_error
 from google.cloud.sql.connector.sqldata_client import SqlDataClient
 from google.cloud.sql.connector.sqldata_client import SqlDataSocket
+from google.cloud.sql.connector.telemetry import drain_gc_close_callbacks
 from google.cloud.sql.connector.telemetry import UNKNOWN_VALUE
 
 
@@ -1121,6 +1123,7 @@ def test_sqldata_socket_close_before_recv_reports_initial_error_before_close() -
 
 
 def test_sqldata_socket_gc_finalizer_and_helper_error_handling() -> None:
+    drain_gc_close_callbacks()
     events: list[str] = []
     mock_stream = MagicMock()
     mock_stream.__iter__.side_effect = lambda: iter([])
@@ -1133,6 +1136,9 @@ def test_sqldata_socket_gc_finalizer_and_helper_error_handling() -> None:
     sock._reader_thread.join(timeout=1.0)
     del sock
     gc.collect()
+    # Deferred outside GC to avoid OTel lock self-deadlock
+    assert events == []
+    drain_gc_close_callbacks()
     assert events == ["gc_close"]
 
     # Direct unit test of _finalize_sqldata_socket swallowing errors on all steps
@@ -1147,7 +1153,10 @@ def test_sqldata_socket_gc_finalizer_and_helper_error_handling() -> None:
         "error": RuntimeError("stream err"),
         "initial_error_reported": False,
     }
-    _finalize_sqldata_socket(bad_q, bad_stream, bad_init_err, bad_close, state)
+    _finalize_sqldata_socket(
+        bad_q, bad_stream, bad_init_err, bad_close, state, threading.Lock()
+    )
+    drain_gc_close_callbacks()
     bad_init_err.assert_called_once()
     bad_close.assert_called_once()
     assert state["initial_error_reported"] is True
@@ -1352,6 +1361,9 @@ async def test_sqldata_client_abandoned_socket_is_gc_collected() -> None:
         del sock
         gc.collect()
 
+    # Callback is queued during GC and executes when drained
+    assert closed_events == []
+    drain_gc_close_callbacks()
     assert closed_events == ["closed"]
     assert len(client._active_sockets) == 0
     await client.close()

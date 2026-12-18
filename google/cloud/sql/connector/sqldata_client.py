@@ -22,6 +22,7 @@ import logging
 import queue
 import socket
 import threading
+import time
 from typing import Any
 import weakref
 
@@ -34,6 +35,7 @@ import grpc
 from google.cloud import sqladmin_v1beta4  # type: ignore[attr-defined]
 from google.cloud.sql.connector.enums import IPTypes
 from google.cloud.sql.connector.exceptions import CloudSQLIPTypeError
+from google.cloud.sql.connector.telemetry import enqueue_gc_close_callback
 from google.cloud.sql.connector.telemetry import UNKNOWN_VALUE
 
 SERVER_PROXY_PORT = 3307
@@ -147,8 +149,9 @@ def _finalize_sqldata_socket(
     on_initial_error: Callable[[Exception], None] | None,
     on_close: Callable[[], None] | None,
     lifecycle_state: dict[str, Any],
+    state_lock: threading.Lock,
 ) -> None:
-    """Clean up resources and emit close/error callbacks if GC'd without close()."""
+    """Clean up resources on GC and defer metric callbacks outside cyclic GC."""
     try:
         request_queue.close()
     except Exception:  # noqa: BLE001, S110
@@ -158,22 +161,30 @@ def _finalize_sqldata_socket(
             response_stream.cancel()
     except Exception:  # noqa: BLE001, S110
         pass
-    if (
-        not lifecycle_state["first_read_done"]
-        and lifecycle_state["error"] is not None
-        and not lifecycle_state["initial_error_reported"]
-        and on_initial_error is not None
-    ):
-        lifecycle_state["initial_error_reported"] = True
-        try:
-            on_initial_error(lifecycle_state["error"])
-        except Exception:  # noqa: BLE001, S110
-            pass
-    if on_close is not None:
-        try:
-            on_close()
-        except Exception:  # noqa: BLE001, S110
-            pass
+
+    def _deferred_callbacks() -> None:
+        initial_err: Exception | None = None
+        with state_lock:
+            if (
+                not lifecycle_state["first_read_done"]
+                and lifecycle_state["error"] is not None
+                and not lifecycle_state["initial_error_reported"]
+                and on_initial_error is not None
+            ):
+                lifecycle_state["initial_error_reported"] = True
+                initial_err = lifecycle_state["error"]
+        if initial_err is not None and on_initial_error is not None:
+            try:
+                on_initial_error(initial_err)
+            except Exception:  # noqa: BLE001, S110
+                pass
+        if on_close is not None:
+            try:
+                on_close()
+            except Exception:  # noqa: BLE001, S110
+                pass
+
+    enqueue_gc_close_callback(_deferred_callbacks)
 
 
 class SqlDataSocket(socket.socket):
@@ -229,6 +240,7 @@ class SqlDataSocket(socket.socket):
             on_initial_error,
             on_close,
             self._lifecycle_state,
+            self._close_lock,
         )
 
         # Start background stream consumer thread
@@ -239,19 +251,23 @@ class SqlDataSocket(socket.socket):
 
     @property
     def _first_read_done(self) -> bool:
-        return bool(self._lifecycle_state["first_read_done"])
+        with self._close_lock:
+            return bool(self._lifecycle_state["first_read_done"])
 
     @_first_read_done.setter
     def _first_read_done(self, value: bool) -> None:
-        self._lifecycle_state["first_read_done"] = value
+        with self._close_lock:
+            self._lifecycle_state["first_read_done"] = value
 
     @property
     def _error(self) -> Exception | None:
-        return self._lifecycle_state["error"]
+        with self._close_lock:
+            return self._lifecycle_state["error"]
 
     @_error.setter
     def _error(self, value: Exception | None) -> None:
-        self._lifecycle_state["error"] = value
+        with self._close_lock:
+            self._lifecycle_state["error"] = value
 
     def _reader_loop(self) -> None:
         try:
@@ -295,13 +311,22 @@ class SqlDataSocket(socket.socket):
                 self._error = e
                 if is_resource_exhausted_error(e) and self._on_resource_exhausted:
                     self._on_resource_exhausted(e)
-                will_fallback = (
-                    not self._first_read_done
-                    and self._fallback_fn is not None
-                    and is_failed_precondition_error(e)
-                )
-                if not self._first_read_done and not will_fallback and self._on_initial_error:
-                    self._lifecycle_state["initial_error_reported"] = True
+                should_report_initial = False
+                with self._close_lock:
+                    will_fallback = (
+                        not self._lifecycle_state["first_read_done"]
+                        and self._fallback_fn is not None
+                        and is_failed_precondition_error(e)
+                    )
+                    if (
+                        not self._lifecycle_state["first_read_done"]
+                        and not will_fallback
+                        and not self._lifecycle_state["initial_error_reported"]
+                        and self._on_initial_error is not None
+                    ):
+                        self._lifecycle_state["initial_error_reported"] = True
+                        should_report_initial = True
+                if should_report_initial and self._on_initial_error is not None:
                     self._on_initial_error(e)
         finally:
             self._read_queue.put(_EOF_SENTINEL)
@@ -530,15 +555,19 @@ class SqlDataSocket(socket.socket):
         except Exception:  # noqa: BLE001, S110
             pass
 
-        if (
-            not self._first_read_done
-            and self._error is not None
-            and not self._lifecycle_state["initial_error_reported"]
-            and self._on_initial_error is not None
-        ):
-            self._lifecycle_state["initial_error_reported"] = True
+        initial_err: Exception | None = None
+        with self._close_lock:
+            if (
+                not self._lifecycle_state["first_read_done"]
+                and self._lifecycle_state["error"] is not None
+                and not self._lifecycle_state["initial_error_reported"]
+                and self._on_initial_error is not None
+            ):
+                self._lifecycle_state["initial_error_reported"] = True
+                initial_err = self._lifecycle_state["error"]
+        if initial_err is not None and self._on_initial_error is not None:
             try:
-                self._on_initial_error(self._error)
+                self._on_initial_error(initial_err)
             except Exception:  # noqa: BLE001, S110
                 pass
 
@@ -589,8 +618,6 @@ class SqlDataClient:
         | None = None,
     ) -> socket.socket:
         """Connects via synchronous gRPC and returns a SqlDataSocket or direct TLS fallback socket."""
-        import time
-
         use_fallback = is_fallback_cached(instance_connection_name)
 
         async def get_direct_socket_sync_factory(

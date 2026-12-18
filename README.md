@@ -827,6 +827,92 @@ Then point `OPENSSL_CONF` to your modified copy when starting your application:
 OPENSSL_CONF=/path/to/openssl.cnf python3 app.py
 ```
 
+### Built-in Client Metrics (BETA)
+
+The connector reports client-side connection metrics to [Cloud Monitoring](https://cloud.google.com/monitoring/docs)
+under the `cloudsql.googleapis.com/client/connector/` prefix, using the
+`cloudsql.googleapis.com/InstanceClient` monitored resource. These metrics
+help you (and Cloud SQL) spot connectivity regressions, for example a rise in
+failed connection attempts or in connection latency. **They are enabled by default.**
+
+| Metric | Description |
+| --- | --- |
+| `open_connection_count` | Connection attempts, labelled with `status` and `connection_part` |
+| `connect_latencies` | Connection establishment latency distribution (ms) |
+| `open_connections` | Currently open connections |
+| `closed_connection_count` | Closed connections |
+| `connection_durations` | Connection lifetime distribution (s) |
+
+> [!NOTE]
+>
+> In the Python Connector, `open_connection_count` and `connect_latencies` are
+> recorded across full connection establishment (including the database driver
+> TLS handshake and login), and `open_connections` / `connection_durations`
+> track each connection from establishment until the underlying socket or driver
+> connection closes.
+
+Metrics are written to the **Cloud SQL instance's project** using the same
+identity the connector uses for the Cloud SQL Admin API. That identity needs
+the `roles/monitoring.metricWriter` role on that project. If you pass custom
+credentials (`credentials=...`), they must carry the
+`https://www.googleapis.com/auth/monitoring.write` (or `cloud-platform`) scope;
+Application Default Credentials (ADC) and unscoped credentials are scoped
+automatically. Export is strictly fail-open: it never affects connectivity. If
+the identity lacks the role or the scope, the connector logs one warning per
+process explaining what to fix and retries with exponential backoff (up to once
+per hour); all further diagnostics go to the [debug logger](#debug-logging)
+only.
+
+In a non-default Cloud universe (`universe_domain` other than `googleapis.com`),
+or when a custom non-`googleapis.com` `sqladmin_api_endpoint` or
+`sql_data_endpoint` is configured, built-in metrics are off by default unless
+you pass `enable_builtin_metrics=True`.
+
+The export is billed to the caller's project (for a service account, the
+project it belongs to), which must have the Cloud Monitoring API enabled.
+`quota_project` changes the billed project, as it does for the Cloud SQL Admin
+API.
+
+Hermetic tests that construct a `Connector` against a mock Admin API should
+pass `enable_builtin_metrics=False` so the test does not try to reach Cloud
+Monitoring.
+
+To turn built-in metrics off:
+
+```python
+from google.cloud.sql.connector import Connector
+
+connector = Connector(enable_builtin_metrics=False)
+```
+
+Two optional labels can be set by the application:
+
+```python
+from google.cloud.sql.connector import ComputePlatform, Connector
+
+connector = Connector(
+    application_name="my-service",                  # application_name
+    compute_platform=ComputePlatform.CLOUD_RUN,     # overrides auto-detection
+)
+```
+
+`application_name` identifies your application and groups its metrics across
+all of its instances. It is only ever the value you set here and is left empty
+otherwise; the connector does not infer it from the environment (instances are
+already distinguished by `client_uid`, and `compute_platform` is auto-detected).
+
+`compute_platform` accepts a `ComputePlatform` enum member or matching string
+(for example, `"gke"`, `"cloud_run"`, `"app_engine"`, `"cloud_functions"`,
+`"gce"`, or `"ai_studio"`).
+
+Metrics are exported every 60 seconds and flushed when `connector.close()` or
+`await connector.close_async()` is called, so short-lived processes should
+close the `Connector` before exiting.
+
+These metrics are in **BETA**: label values are documented in the metric
+descriptors and pinned by tests, but the feature is subject to the Cloud SQL
+pre-GA terms.
+
 ### Debug Logging
 
 The Cloud SQL Python Connector uses the standard [Python logging module][python-logging]
