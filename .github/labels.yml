@@ -85,3 +85,11 @@
 - name: "flakybot: issue"
   color: a9f9f7
   description: An issue filed by the Flaky Bot. Should not be added manually.
+
+- name: "kokoro:run"
+  color: C1FFB2
+  description: Add this label to trigger Kokoro presubmit tests.
+
+- name: "kokoro:force-run"
+  color: C1FFB2
+  description: Add this label to force Kokoro to re-run the tests.
