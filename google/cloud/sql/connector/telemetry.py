@@ -197,7 +197,7 @@ _METADATA_HEADERS = {"Metadata-Flavor": "Google"}
 
 _ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;]*[a-zA-Z]")
 _CONTROL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f]")
-_REGION_RE = re.compile(r"^[a-z][a-z0-9-]{0,62}$")
+_REGION_RE = re.compile(r"^[a-z][a-z0-9-]{0,62}\Z")
 
 # Lock-free queue for GC-finalized close callbacks so OTel locks are never
 # acquired synchronously inside cyclic garbage collection.
@@ -256,12 +256,14 @@ def _version() -> str:
 
 def is_default_universe_endpoint(endpoint: str | None) -> bool:
     """Return True if endpoint is unset or a valid HTTPS googleapis.com host."""
-    if not endpoint:
+    if endpoint is None or endpoint == "":
         return True
-    cleaned = endpoint.strip()
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F or ch == "\\" for ch in endpoint):
+        return False
+    cleaned = endpoint.strip(" ")
     if not cleaned:
         return True
-    if any(ord(ch) <= 0x20 or ord(ch) == 0x7F or ch == "\\" for ch in cleaned):
+    if " " in cleaned:
         return False
     try:
         if "://" in cleaned:
@@ -275,8 +277,11 @@ def is_default_universe_endpoint(endpoint: str | None) -> bool:
         port = parsed.port
         if port is not None and port != 443:
             return False
-        host = (parsed.hostname or "").rstrip(".").lower()
+        raw_host = (parsed.hostname or "").lower()
     except ValueError:
+        return False
+    host = raw_host.removesuffix(".")
+    if not host or "" in host.split("."):
         return False
     return host == _DEFAULT_UNIVERSE_DOMAIN or host.endswith(
         f".{_DEFAULT_UNIVERSE_DOMAIN}"
@@ -337,6 +342,54 @@ def detect_database_engine_type(db_version: str | None) -> str:
     return UNKNOWN_VALUE
 
 
+def _set_response_socket_timeout(resp: Any, timeout_s: float) -> None:
+    """Best-effort clamp of the underlying socket timeout on a streaming Response."""
+    raw = getattr(resp, "raw", None)
+    if raw is None:
+        return
+    fp = getattr(raw, "_fp", None)
+    raw_sock = getattr(getattr(getattr(fp, "fp", None), "raw", None), "_sock", None)
+    conn_sock = getattr(getattr(raw, "connection", None), "sock", None)
+    for sock in (raw_sock, conn_sock):
+        if sock is not None and hasattr(sock, "settimeout"):
+            try:
+                sock.settimeout(max(0.001, timeout_s))
+            except Exception:  # noqa: BLE001, S110
+                pass
+            return
+
+
+def _read_metadata_body(resp: Any, deadline: float) -> bytes | None:
+    """Read up to _MAX_METADATA_BYTES from a streaming Response within deadline."""
+    chunks = bytearray()
+    raw = getattr(resp, "raw", None)
+    read_fn = getattr(raw, "read1", None) or getattr(raw, "read", None)
+    if callable(read_fn):
+        while len(chunks) < _MAX_METADATA_BYTES:
+            remaining_s = deadline - time.monotonic()
+            if remaining_s <= 0:
+                return None
+            _set_response_socket_timeout(resp, remaining_s)
+            chunk = read_fn(_MAX_METADATA_BYTES - len(chunks))
+            if not chunk:
+                break
+            chunks.extend(chunk[: _MAX_METADATA_BYTES - len(chunks)])
+            if time.monotonic() >= deadline and len(chunks) < _MAX_METADATA_BYTES:
+                return None
+        return bytes(chunks)
+
+    for chunk in resp.iter_content(chunk_size=_MAX_METADATA_BYTES):
+        if time.monotonic() >= deadline:
+            return None
+        if not chunk:
+            continue
+        remaining = _MAX_METADATA_BYTES - len(chunks)
+        chunks.extend(chunk[:remaining])
+        if len(chunks) >= _MAX_METADATA_BYTES:
+            break
+    return bytes(chunks)
+
+
 def _query_metadata(url: str) -> str | None:
     """Query the GCE metadata server with a strict total deadline; return None on error."""
     deadline = time.monotonic() + METADATA_TIMEOUT_S
@@ -354,17 +407,9 @@ def _query_metadata(url: str) -> str | None:
                     resp.status_code == 200
                     and resp.headers.get("Metadata-Flavor") == "Google"
                 ):
-                    chunks = bytearray()
-                    for chunk in resp.iter_content(chunk_size=_MAX_METADATA_BYTES):
-                        if time.monotonic() > deadline:
-                            return None
-                        if not chunk:
-                            continue
-                        remaining = _MAX_METADATA_BYTES - len(chunks)
-                        chunks.extend(chunk[:remaining])
-                        if len(chunks) >= _MAX_METADATA_BYTES:
-                            break
-                    return chunks.decode("utf-8", errors="replace").strip()
+                    body = _read_metadata_body(resp, deadline)
+                    if body is not None:
+                        return body.decode("utf-8", errors="replace").strip()
     except Exception:  # noqa: BLE001, S110
         pass
     return None
@@ -374,11 +419,11 @@ def detect_client_region(zone_text: str | None = None) -> str:
     """Detect client GCP region from GCE metadata zone, or 'unknown'."""
     try:
         raw = zone_text if zone_text is not None else _query_metadata(_METADATA_ZONE_URL)
-        if not raw:
+        if not raw or "\n" in raw or "\r" in raw:
             return UNKNOWN_VALUE
         zone = raw.rsplit("/", 1)[-1]
         region = zone.rsplit("-", 1)[0].lower() if "-" in zone else zone.lower()
-        if not _REGION_RE.match(region):
+        if not _REGION_RE.fullmatch(region):
             return UNKNOWN_VALUE
         return region
     except Exception:  # noqa: BLE001
@@ -815,10 +860,6 @@ class NullTelemetryProvider:
     def shutdown(self, timeout_millis: float = SHUTDOWN_TIMEOUT_MS) -> bool:
         return True
 
-    def schedule_client_close(self, client: Any) -> bool:
-        """Return True immediately since no exports are in flight."""
-        return True
-
     def create_metric_recorder(
         self,
         project_id: str,
@@ -933,7 +974,6 @@ def _system_metrics_exporter_class() -> Any:
             self._max_write_timeout_s = max_write_timeout_s
             self._lock = threading.Lock()
             self._exports_in_flight = 0
-            self._deferred_close_client: Any = None
             self._project_states: dict[str, _ProjectExportState] = {}
             if project_id:
                 self._project_states[project_id] = _ProjectExportState()
@@ -946,6 +986,8 @@ def _system_metrics_exporter_class() -> Any:
         def _get_or_create_state_locked(
             self, project_id: str
         ) -> _ProjectExportState | None:
+            if not project_id:
+                return None
             state = self._project_states.get(project_id)
             if state is not None:
                 return state
@@ -963,14 +1005,6 @@ def _system_metrics_exporter_class() -> Any:
         def set_max_write_timeout_s(self, timeout_s: float) -> None:
             with self._lock:
                 self._max_write_timeout_s = timeout_s
-
-        def close_client_when_idle(self, client: Any) -> bool:
-            """Schedule client close once in-flight exports finish; return True if idle."""
-            with self._lock:
-                if self._exports_in_flight == 0:
-                    return True
-                self._deferred_close_client = client
-                return False
 
         def export(
             self,
@@ -1001,6 +1035,8 @@ def _system_metrics_exporter_class() -> Any:
                                     continue
                                 by_project.setdefault(proj, []).append(ts)
                 for proj, series in by_project.items():
+                    if time.monotonic() >= deadline:
+                        break
                     with self._lock:
                         state = self._get_or_create_state_locked(proj)
                         if state is None or time.monotonic() < state.suspended_until:
@@ -1015,20 +1051,17 @@ def _system_metrics_exporter_class() -> Any:
                 # never logs noisy tracebacks or invokes the global error handler.
                 return MetricExportResult.SUCCESS
             except Exception as err:  # noqa: BLE001
-                self._handle_export_error(err, deadline, project_id=self.project_id)
+                if self.project_id:
+                    self._handle_export_error(err, deadline, project_id=self.project_id)
+                else:
+                    logger.debug(
+                        "built-in metrics export failed: %s",
+                        _sanitize_log_text(err),
+                    )
                 return MetricExportResult.SUCCESS
             finally:
-                deferred_client: Any = None
                 with self._lock:
                     self._exports_in_flight -= 1
-                    if (
-                        self._exports_in_flight == 0
-                        and self._deferred_close_client is not None
-                    ):
-                        deferred_client = self._deferred_close_client
-                        self._deferred_close_client = None
-                if deferred_client is not None:
-                    _close_monitoring_client(deferred_client)
 
         def _handle_export_success(self, project_id: str | None = None) -> None:
             proj = self.project_id if project_id is None else project_id
@@ -1535,10 +1568,6 @@ class _TelemetryProvider:
             )
         return not self._exporter.export_in_flight
 
-    def schedule_client_close(self, client: Any) -> bool:
-        """Close client after in-flight exports complete; return True if idle now."""
-        return bool(self._exporter.close_client_when_idle(client))
-
     def create_metric_recorder(
         self,
         project_id: str,
@@ -1873,7 +1902,9 @@ class _TelemetryMixin:
                         # the Monitoring client succeeded.
                         zone_text = _query_metadata(_METADATA_ZONE_URL)
                         on_gce = zone_text is not None
-                        client_region = detect_client_region(zone_text=zone_text)
+                        client_region = detect_client_region(
+                            zone_text=zone_text or ""
+                        )
                         if not self._configured_compute_platform:
                             compute_platform = detect_compute_platform(on_gce=on_gce)
                         metrics_principal = detect_principal(
@@ -1921,8 +1952,11 @@ class _TelemetryMixin:
                 return NullTelemetryProvider()
             if self._telemetry_provider is not None:
                 return self._telemetry_provider
-            if self._telemetry_starting:
-                # Initialization is still in flight on a background executor
+            if self._telemetry_starting or (
+                self._telemetry_start_future is not None
+                and not self._telemetry_start_future.done()
+            ):
+                # Initialization is queued or in flight on a background executor
                 # thread; fail open rather than blocking the caller.
                 return NullTelemetryProvider()
             need_start = not self._telemetry_started
@@ -2011,16 +2045,21 @@ class _TelemetryMixin:
             client = self._monitoring_client
             self._monitoring_client = None
 
-        flushed = True
         if provider is not None:
+            def _shutdown_and_close() -> bool:
+                try:
+                    return provider.shutdown()
+                finally:
+                    if client is not None:
+                        _close_monitoring_client(client)
+
             loop = asyncio.get_running_loop()
             try:
                 result = await asyncio.wait_for(
-                    loop.run_in_executor(None, provider.shutdown),
+                    loop.run_in_executor(None, _shutdown_and_close),
                     timeout=TELEMETRY_SHUTDOWN_TIMEOUT_S,
                 )
             except TimeoutError as err:
-                flushed = False
                 logger.debug(
                     "Built-in metrics failed to shut down cleanly: %s",
                     _sanitize_log_text(err),
@@ -2032,11 +2071,8 @@ class _TelemetryMixin:
                 )
             else:
                 if result is False:
-                    flushed = False
                     logger.debug(
                         "Built-in metrics gave up on a write still in flight"
                     )
-        if client is not None and (
-            flushed or provider is None or provider.schedule_client_close(client)
-        ):
+        elif client is not None:
             _close_monitoring_client(client)

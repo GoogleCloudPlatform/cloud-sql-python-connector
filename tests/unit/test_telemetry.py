@@ -601,8 +601,15 @@ class TestTelemetryEdgeCasesAndCoverage:
 
         assert is_default_universe_endpoint("http://[::1") is False
         assert is_default_universe_endpoint("  https://sqladmin.googleapis.com  ") is True
+        assert is_default_universe_endpoint("https://sqladmin.googleapis.com.") is True
         assert is_default_universe_endpoint("   ") is True
         # Strict SEC-06 rejection cases
+        assert is_default_universe_endpoint("\r\n") is False
+        assert is_default_universe_endpoint("\thttps://sqladmin.googleapis.com") is False
+        assert is_default_universe_endpoint("https://sqladmin.googleapis.com foo") is False
+        assert is_default_universe_endpoint("https://.googleapis.com") is False
+        assert is_default_universe_endpoint("https://sqladmin.googleapis.com..") is False
+        assert is_default_universe_endpoint("https://sqladmin..googleapis.com") is False
         assert is_default_universe_endpoint("http://sqladmin.googleapis.com") is False
         assert is_default_universe_endpoint("https://sqladmin.googleapis.com:8443") is False
         assert is_default_universe_endpoint("https://user@sqladmin.googleapis.com") is False
@@ -616,7 +623,10 @@ class TestTelemetryEdgeCasesAndCoverage:
         assert ip_type_value("   ") == UNKNOWN_VALUE
         assert ip_type_value("CUSTOM_TYPE") == "custom_type"
         assert detect_client_region("uscentral1") == "uscentral1"
-        # SEC-08 region validation rejects malformed/oversized regions
+        # SEC-08 region validation rejects malformed/oversized/trailing-newline regions
+        assert telemetry._REGION_RE.fullmatch("us-central1\n") is None
+        assert detect_client_region("uscentral1\n") == UNKNOWN_VALUE
+        assert detect_client_region("us-central1\n") == UNKNOWN_VALUE
         assert detect_client_region("123-bad-a") == UNKNOWN_VALUE
         assert detect_client_region("us-central1\nfoo-a") == UNKNOWN_VALUE
         assert detect_client_region("a" * 64 + "-a") == UNKNOWN_VALUE
@@ -728,6 +738,78 @@ class TestTelemetryEdgeCasesAndCoverage:
                 assert telemetry._query_metadata("http://169.254.169.254/test") is None
         finally:
             telemetry.METADATA_TIMEOUT_S = prev_timeout
+
+        # 5. raw.read1() path with socket timeout clamping and slow-drip deadline cutoff
+        timeouts_set: list[float] = []
+
+        class _FakeRawSock:
+            def settimeout(self, t: float) -> None:
+                timeouts_set.append(t)
+
+        class _FakeRawStream:
+            def __init__(self, pieces: list[bytes], delay: float = 0.0) -> None:
+                self._pieces = iter(pieces)
+                self._delay = delay
+                self.connection = SimpleNamespace(sock=_FakeRawSock())
+
+            def read1(self, n: int) -> bytes:
+                if self._delay:
+                    time.sleep(self._delay)
+                try:
+                    return next(self._pieces)[:n]
+                except StopIteration:
+                    return b""
+
+        class _RawResp:
+            def __init__(self, raw_stream: Any) -> None:
+                self.status_code = 200
+                self.headers = {"Metadata-Flavor": "Google"}
+                self.raw = raw_stream
+
+            def __enter__(self) -> Self:
+                return self
+
+            def __exit__(self, *args: object) -> None:
+                pass
+
+        raw_ok_resp = _RawResp(_FakeRawStream([b"projects/1/zones/", b"us-central1-a"]))
+        with patch.object(
+            telemetry.requests,
+            "Session",
+            return_value=_FakeSession(resp=raw_ok_resp),
+        ):
+            assert (
+                telemetry._query_metadata("http://169.254.169.254/test")
+                == "projects/1/zones/us-central1-a"
+            )
+        assert timeouts_set  # underlying socket timeout clamped before reads
+
+        # Slow-drip on raw.read1() aborts once deadline passes
+        prev_timeout = telemetry.METADATA_TIMEOUT_S
+        telemetry.METADATA_TIMEOUT_S = 0.03
+        try:
+            raw_slow_resp = _RawResp(
+                _FakeRawStream([b"a", b"b", b"c"], delay=0.04)
+            )
+            with patch.object(
+                telemetry.requests,
+                "Session",
+                return_value=_FakeSession(resp=raw_slow_resp),
+            ):
+                assert telemetry._query_metadata("http://169.254.169.254/test") is None
+        finally:
+            telemetry.METADATA_TIMEOUT_S = prev_timeout
+
+        # Defensive error handling when sock.settimeout raises and already-expired deadline
+        bad_sock = MagicMock()
+        bad_sock.settimeout.side_effect = OSError("closed")
+        bad_raw = SimpleNamespace(
+            connection=SimpleNamespace(sock=bad_sock),
+            read1=lambda _n: b"x",
+        )
+        bad_resp = SimpleNamespace(raw=bad_raw)
+        telemetry._set_response_socket_timeout(bad_resp, 1.0)
+        assert telemetry._read_metadata_body(bad_resp, time.monotonic() - 1.0) is None
 
     def test_detect_principal_paths(
         self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
@@ -1059,7 +1141,9 @@ class TestTelemetryEdgeCasesAndCoverage:
         exported_projects = {req.name for req, _ in client.requests}
         assert exported_projects == {"projects/my-project", "projects/proj-2"}
 
-        # Tracked projects cap drops excess projects cleanly
+        # Tracked projects cap drops excess projects cleanly and never tracks ""
+        assert multi_exporter._get_or_create_state_locked("") is None
+        assert "" not in multi_exporter._project_states
         for i in range(telemetry._MAX_TRACKED_PROJECTS):
             multi_exporter._get_or_create_state_locked(f"cap-{i}")
         assert multi_exporter._get_or_create_state_locked("over-cap") is None
@@ -1068,9 +1152,23 @@ class TestTelemetryEdgeCasesAndCoverage:
             RuntimeError("over cap"), time.monotonic() + 5.0, project_id="over-cap"
         )
 
-        # Outer exception in export() is caught cleanly
+        # Exhausted export deadline skips tail projects without putting them in backoff
+        deadline_client = _FakeMonitoringClient()
+        deadline_exporter = _system_metrics_exporter_class()(
+            project_id="", client=deadline_client
+        )
+        assert (
+            deadline_exporter.export(multi_data, timeout_millis=0.0)
+            == MetricExportResult.SUCCESS
+        )
+        assert deadline_client.requests == []
+        assert deadline_exporter._project_states == {}
+
+        # Outer exception in export() is caught cleanly (both with and without project_id)
         bad_metrics_data = SimpleNamespace(resource_metrics=123)
         assert exporter.export(bad_metrics_data) == MetricExportResult.SUCCESS
+        assert multi_exporter.export(bad_metrics_data) == MetricExportResult.SUCCESS
+        assert "" not in multi_exporter._project_states
 
         # Expired deadline in _write raises TimeoutError
         with pytest.raises(TimeoutError, match="ran out of time"):
@@ -1437,7 +1535,8 @@ class TestTelemetryEdgeCasesAndCoverage:
         assert race_client.transport.closed is True
         assert h_race._monitoring_client is None
 
-        # 7. _shutdown_telemetry timeout, exception, and deferred client close branches
+        # 7. _shutdown_telemetry: client closes AFTER provider.shutdown() completes,
+        #    never before final flush, including on timeout, error, or no-provider paths
         h_sd = _Harness(
             enable_builtin_metrics=True,
             application_name="",
@@ -1449,16 +1548,23 @@ class TestTelemetryEdgeCasesAndCoverage:
             quota_project=None,
             user_agent=None,
         )
-        # In-flight False with schedule_client_close returning False -> deferred close
+        # In-flight False -> provider.shutdown() runs to completion, then client closes
         c_inflight = _FakeMonitoringClient()
         p_inflight = MagicMock()
         p_inflight.shutdown.return_value = False
-        p_inflight.schedule_client_close.return_value = False
         h_sd._monitoring_client = c_inflight
         h_sd._telemetry_provider = p_inflight
         await h_sd._shutdown_telemetry()
-        assert c_inflight.transport.closed is False
-        p_inflight.schedule_client_close.assert_called_once_with(c_inflight)
+        p_inflight.shutdown.assert_called_once()
+        assert c_inflight.transport.closed is True
+
+        # No provider, only client -> closes client directly
+        c_only = _FakeMonitoringClient()
+        h_sd._telemetry_closed = False
+        h_sd._monitoring_client = c_only
+        h_sd._telemetry_provider = None
+        await h_sd._shutdown_telemetry()
+        assert c_only.transport.closed is True
 
         # Provider raising exception during shutdown -> still closes client
         c_err = _FakeMonitoringClient()
@@ -1470,19 +1576,23 @@ class TestTelemetryEdgeCasesAndCoverage:
         await h_sd._shutdown_telemetry()
         assert c_err.transport.closed is True
 
-        # TimeoutError during shutdown with real exporter in flight -> deferred close runs on exit
-        export_started = threading.Event()
-        allow_export_done = threading.Event()
+        # Periodic export in flight + shutdown timeout: final flush still runs on an
+        # open client, and client closes ONLY AFTER provider.shutdown() returns
+        periodic_started = threading.Event()
+        allow_periodic_done = threading.Event()
+        saw_closed_during_write: list[bool] = []
 
-        class _SlowWriteClient(_FakeMonitoringClient):
+        class _OrderedFlushClient(_FakeMonitoringClient):
             def create_service_time_series(
                 self, request: Any, timeout: float | None = None, metadata: Any = None
             ) -> None:
-                export_started.set()
-                allow_export_done.wait(timeout=2.0)
+                saw_closed_during_write.append(self.transport.closed)
+                if not periodic_started.is_set():
+                    periodic_started.set()
+                    allow_periodic_done.wait(timeout=2.0)
                 super().create_service_time_series(request, timeout, metadata)
 
-        c_timeout = _SlowWriteClient()
+        c_timeout = _OrderedFlushClient()
         real_slow_prov = _TelemetryProvider(
             project_id="p1",
             client_uid="u",
@@ -1493,25 +1603,35 @@ class TestTelemetryEdgeCasesAndCoverage:
             monitoring_client=c_timeout,
             export_interval_millis=60_000,
         )
-        real_slow_prov.create_metric_recorder("p1", "r", "i").record_open_connection_count(
-            MetricAttributes()
-        )
+        rec_slow = real_slow_prov.create_metric_recorder("p1", "r", "i")
+        rec_slow.record_open_connection_count(MetricAttributes())
+
+        # Start an in-flight collect/export concurrently before shutdown
+        periodic_thread = threading.Thread(target=real_slow_prov._provider.force_flush)
+        periodic_thread.start()
+        assert periodic_started.wait(timeout=2.0)
+        # Record another metric that must be flushed by provider.shutdown()'s final collect
+        rec_slow.record_open_connection_count(MetricAttributes())
+
         h_sd._telemetry_closed = False
         h_sd._monitoring_client = c_timeout
         h_sd._telemetry_provider = real_slow_prov
         monkeypatch.setattr(telemetry, "TELEMETRY_SHUTDOWN_TIMEOUT_S", 0.05)
         await h_sd._shutdown_telemetry()
-        assert export_started.wait(timeout=2.0)
-        # While export is still in flight, transport is not yet closed
+        # Client must remain open while periodic export & final flush are still running
         assert c_timeout.transport.closed is False
-        allow_export_done.set()
-        # Once the in-flight export exits, deferred close closes transport automatically
+        allow_periodic_done.set()
+        periodic_thread.join(timeout=2.0)
+        # Once provider.shutdown() completes, client closes automatically
         deadline = time.monotonic() + 2.0
         while not c_timeout.transport.closed and time.monotonic() < deadline:
             await asyncio.sleep(0.02)
         assert c_timeout.transport.closed is True
+        # Both the in-flight write and final shutdown flush ran on an open client
+        assert len(saw_closed_during_write) >= 2
+        assert all(was_closed is False for was_closed in saw_closed_during_write)
 
-        # 8. Double-checked lock paths in _get_telemetry_provider and _metric_recorder
+        # 8. Double-checked lock & pending-future paths in _get_telemetry_provider / _metric_recorder
         h_dcl = _Harness(
             enable_builtin_metrics=True,
             application_name="",
@@ -1523,6 +1643,23 @@ class TestTelemetryEdgeCasesAndCoverage:
             quota_project=None,
             user_agent=None,
         )
+        # Queued (not-yet-started) _telemetry_start_future must NOT block on event loop
+        ensure_called = False
+
+        def _should_not_run() -> None:
+            nonlocal ensure_called
+            ensure_called = True
+
+        h_dcl._ensure_telemetry_started = _should_not_run  # type: ignore[method-assign]
+        pending_fut: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+        h_dcl._telemetry_start_future = pending_fut
+        assert h_dcl._telemetry_starting is False
+        assert h_dcl._telemetry_started is False
+        assert isinstance(h_dcl._get_telemetry_provider(), NullTelemetryProvider)
+        assert isinstance(h_dcl._metric_recorder("p1", "r", "i"), NullMetricRecorder)
+        assert ensure_called is False
+        pending_fut.set_result(None)
+
         # Close happens during _ensure_telemetry_started -> NullTelemetryProvider
         h_dcl._ensure_telemetry_started = lambda: setattr(h_dcl, "_telemetry_closed", True)  # type: ignore[method-assign]
         assert isinstance(h_dcl._get_telemetry_provider(), NullTelemetryProvider)
@@ -1530,7 +1667,6 @@ class TestTelemetryEdgeCasesAndCoverage:
         # Provider populated concurrently during _ensure_telemetry_started -> returns existing
         h_dcl._telemetry_closed = False
         pre_provider = NullTelemetryProvider()
-        assert pre_provider.schedule_client_close(object()) is True
         h_dcl._ensure_telemetry_started = lambda: setattr(  # type: ignore[method-assign]
             h_dcl, "_telemetry_provider", pre_provider
         )
@@ -1869,3 +2005,35 @@ class TestTelemetryEdgeCasesAndCoverage:
         h_mismatch._ensure_telemetry_started()
         assert len(ctor_calls) == 1  # No new MetricServiceClient created
         assert h_mismatch._monitoring_client is None
+
+        # 4. Off-GCP startup probes _METADATA_ZONE_URL at most once (no second probe)
+        probed_urls: list[str] = []
+
+        def _record_probe(url: str) -> str | None:
+            probed_urls.append(url)
+            return None
+
+        monkeypatch.setattr(telemetry, "_query_metadata", _record_probe)
+        h_off_gcp = _Harness(
+            enable_builtin_metrics=True,
+            application_name="",
+            compute_platform=None,
+            credentials=SimpleNamespace(service_account_email="default"),
+            used_adc=True,
+            universe_domain="googleapis.com",
+            sqladmin_api_endpoint=None,
+            quota_project=None,
+            user_agent=None,
+        )
+        monkeypatch.setattr(
+            telemetry.google.auth,
+            "default",
+            lambda scopes=None: (
+                SimpleNamespace(service_account_email="default"),
+                None,
+            ),
+        )
+        h_off_gcp._ensure_telemetry_started()
+        assert probed_urls == [telemetry._METADATA_ZONE_URL]
+        assert h_off_gcp._client_region == UNKNOWN_VALUE
+        assert h_off_gcp._compute_platform == UNKNOWN_VALUE
