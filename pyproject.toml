@@ -45,7 +45,7 @@ dependencies = [
     "cryptography>=42.0.0",
     "dnspython>=2.0.0",
     "Requests",
-    "google-auth>=2.63.3",
+    "google-auth>=2.63.7",
     "google-cloud-sql>=0.1.1",
     # CVE-2026-141413, CVE-2026-141414
     "urllib3>=2.8.1",
