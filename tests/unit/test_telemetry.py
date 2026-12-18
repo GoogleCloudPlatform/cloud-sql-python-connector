@@ -15,6 +15,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Callable
 from collections.abc import Iterator
 from contextlib import contextmanager
 import gc
@@ -624,6 +625,7 @@ class TestTelemetryEdgeCasesAndCoverage:
         assert ip_type_value("CUSTOM_TYPE") == "custom_type"
         assert detect_client_region("uscentral1") == "uscentral1"
         # SEC-08 region validation rejects malformed/oversized/trailing-newline regions
+        assert telemetry._REGION_RE.match("us-central1\n") is None
         assert telemetry._REGION_RE.fullmatch("us-central1\n") is None
         assert detect_client_region("uscentral1\n") == UNKNOWN_VALUE
         assert detect_client_region("us-central1\n") == UNKNOWN_VALUE
@@ -2037,3 +2039,66 @@ class TestTelemetryEdgeCasesAndCoverage:
         assert probed_urls == [telemetry._METADATA_ZONE_URL]
         assert h_off_gcp._client_region == UNKNOWN_VALUE
         assert h_off_gcp._compute_platform == UNKNOWN_VALUE
+
+    @pytest.mark.asyncio
+    async def test_shutdown_telemetry_shields_executor_future_and_closes_on_schedule_error(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # 1. Timeout on wait_for must NOT cancel the underlying executor future
+        #    so queued shutdown still finishes and closes the Monitoring client.
+        loop = asyncio.get_running_loop()
+        pending_fn: list[Callable[[], Any]] = []
+        scheduled_futs: list[asyncio.Future[Any]] = []
+
+        def _fake_run_in_executor(_executor: Any, fn: Callable[[], Any]) -> asyncio.Future[Any]:
+            fut: asyncio.Future[Any] = loop.create_future()
+            pending_fn.append(fn)
+            scheduled_futs.append(fut)
+            return fut
+
+        closed_clients: list[Any] = []
+        shutdown_calls: list[str] = []
+
+        class _FakeProvider:
+            def shutdown(self) -> bool:
+                shutdown_calls.append("shutdown")
+                return True
+
+        fake_client = SimpleNamespace(
+            transport=SimpleNamespace(close=lambda: closed_clients.append("closed"))
+        )
+
+        class _Harness(telemetry._TelemetryMixin):
+            def __init__(self) -> None:
+                self._telemetry_lock = threading.Lock()
+                self._telemetry_closed = False
+                self._telemetry_provider: Any = _FakeProvider()
+                self._metric_recorders: dict[Any, Any] = {}
+                self._monitoring_client: Any = fake_client
+
+        h = _Harness()
+        monkeypatch.setattr(telemetry, "TELEMETRY_SHUTDOWN_TIMEOUT_S", 0.01)
+        monkeypatch.setattr(loop, "run_in_executor", _fake_run_in_executor)
+
+        await h._shutdown_telemetry()
+        assert len(scheduled_futs) == 1
+        assert not scheduled_futs[0].cancelled()
+        # Simulate worker picking up the shielded task after close_async timed out.
+        res = pending_fn[0]()
+        scheduled_futs[0].set_result(res)
+        assert shutdown_calls == ["shutdown"]
+        assert closed_clients == ["closed"]
+
+        # 2. If run_in_executor itself raises, client is still closed cleanly.
+        closed_on_err: list[str] = []
+        h_err = _Harness()
+        h_err._monitoring_client = SimpleNamespace(
+            transport=SimpleNamespace(close=lambda: closed_on_err.append("closed"))
+        )
+
+        def _failing_run_in_executor(_executor: Any, _fn: Callable[[], Any]) -> Any:
+            raise RuntimeError("executor already shut down")
+
+        monkeypatch.setattr(loop, "run_in_executor", _failing_run_in_executor)
+        await h_err._shutdown_telemetry()
+        assert closed_on_err == ["closed"]

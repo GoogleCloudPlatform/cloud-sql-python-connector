@@ -193,7 +193,10 @@ _METADATA_EMAIL_URL = (
     "http://169.254.169.254/computeMetadata/v1/instance/"
     "service-accounts/default/email"
 )
-_METADATA_HEADERS = {"Metadata-Flavor": "Google"}
+_METADATA_HEADERS = {
+    "Metadata-Flavor": "Google",
+    "Accept-Encoding": "identity",
+}
 
 _ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;]*[a-zA-Z]")
 _CONTROL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f]")
@@ -2055,24 +2058,46 @@ class _TelemetryMixin:
 
             loop = asyncio.get_running_loop()
             try:
-                result = await asyncio.wait_for(
-                    loop.run_in_executor(None, _shutdown_and_close),
-                    timeout=TELEMETRY_SHUTDOWN_TIMEOUT_S,
-                )
-            except TimeoutError as err:
-                logger.debug(
-                    "Built-in metrics failed to shut down cleanly: %s",
-                    _sanitize_log_text(err),
-                )
+                shutdown_fut = loop.run_in_executor(None, _shutdown_and_close)
             except Exception as err:  # noqa: BLE001
                 logger.debug(
-                    "Built-in metrics failed to shut down cleanly: %s",
+                    "Built-in metrics failed to schedule shutdown: %s",
                     _sanitize_log_text(err),
                 )
+                if client is not None:
+                    _close_monitoring_client(client)
             else:
-                if result is False:
-                    logger.debug(
-                        "Built-in metrics gave up on a write still in flight"
+                def _log_background_shutdown_error(
+                    fut: asyncio.Future[bool],
+                ) -> None:
+                    if not fut.cancelled():
+                        exc = fut.exception()
+                        if exc is not None:
+                            logger.debug(
+                                "Built-in metrics background shutdown failed: %s",
+                                _sanitize_log_text(exc),
+                            )
+
+                shutdown_fut.add_done_callback(_log_background_shutdown_error)
+                try:
+                    result = await asyncio.wait_for(
+                        asyncio.shield(shutdown_fut),
+                        timeout=TELEMETRY_SHUTDOWN_TIMEOUT_S,
                     )
+                except TimeoutError as err:
+                    logger.debug(
+                        "Built-in metrics failed to shut down cleanly: %s",
+                        _sanitize_log_text(err),
+                    )
+                except Exception as err:  # noqa: BLE001
+                    logger.debug(
+                        "Built-in metrics failed to shut down cleanly: %s",
+                        _sanitize_log_text(err),
+                    )
+                else:
+                    if result is False:
+                        logger.debug(
+                            "Built-in metrics gave up on a write still in flight"
+                        )
         elif client is not None:
             _close_monitoring_client(client)
