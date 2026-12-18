@@ -1,5 +1,13 @@
 # Changelog
 
+## [1.24.4](https://github.com/GoogleCloudPlatform/cloud-sql-python-connector/compare/v1.24.3...v1.24.4) (2026-12-18)
+
+
+### Bug Fixes
+
+* **deps:** require google-auth&gt;=2.63.7 ([#1554](https://github.com/GoogleCloudPlatform/cloud-sql-python-connector/issues/1554)) ([8cc41b2](https://github.com/GoogleCloudPlatform/cloud-sql-python-connector/commit/8cc41b2187a92136adf7345eb1818fd99e12fcea))
+* **deps:** require urllib3&gt;=2.8.1 ([#1547](https://github.com/GoogleCloudPlatform/cloud-sql-python-connector/issues/1547)) ([e0e4edb](https://github.com/GoogleCloudPlatform/cloud-sql-python-connector/commit/e0e4edb0fa97ba29cb62624510f0e699f41d77d8))
+
 ## [1.24.3](https://github.com/GoogleCloudPlatform/cloud-sql-python-connector/compare/v1.24.2...v1.24.3) (2026-12-14)
 
 
