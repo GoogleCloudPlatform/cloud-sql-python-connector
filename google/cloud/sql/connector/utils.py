@@ -15,11 +15,18 @@ limitations under the License.
 """
 
 import asyncio
+import contextlib
+import os
 import tempfile
+import threading
+from types import TracebackType
 
 from cryptography.hazmat.backends import default_backend
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
+
+_TEMP_DIR_LOCKS_GUARD = threading.Lock()
+_TEMP_DIR_LOCKS: dict[str, threading.Lock] = {}
 
 
 async def generate_keys() -> tuple[bytes, str]:
@@ -64,10 +71,28 @@ class AsyncTemporaryDirectory:
 
     async def __aenter__(self) -> str:
         self.temp_dir = await asyncio.to_thread(tempfile.TemporaryDirectory)
+        self._lock = threading.Lock()
+        with _TEMP_DIR_LOCKS_GUARD:
+            _TEMP_DIR_LOCKS[os.path.normpath(self.temp_dir.name)] = self._lock
         return self.temp_dir.name
 
-    async def __aexit__(self, exc_type, exc_val, exc_tb) -> None:
-        await asyncio.to_thread(self.temp_dir.cleanup)
+    async def __aexit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc_val: BaseException | None,
+        exc_tb: TracebackType | None,
+    ) -> None:
+        def _cleanup() -> None:
+            key = os.path.normpath(self.temp_dir.name)
+            with self._lock:
+                try:
+                    self.temp_dir.cleanup()
+                finally:
+                    with _TEMP_DIR_LOCKS_GUARD:
+                        if _TEMP_DIR_LOCKS.get(key) is self._lock:
+                            del _TEMP_DIR_LOCKS[key]
+
+        await asyncio.to_thread(_cleanup)
 
 
 def _write_files(
@@ -78,12 +103,27 @@ def _write_files(
     key_filename: str,
     priv_key: bytes,
 ) -> None:
-    with open(ca_filename, "w+") as ca_out:
-        ca_out.write(serverCaCert)
-    with open(cert_filename, "w+") as ephemeral_out:
-        ephemeral_out.write(ephemeralCert)
-    with open(key_filename, "wb") as priv_out:
-        priv_out.write(priv_key)
+    key = os.path.normpath(os.path.dirname(key_filename))
+    with _TEMP_DIR_LOCKS_GUARD:
+        lock = _TEMP_DIR_LOCKS.get(key)
+    ctx = lock if lock is not None else contextlib.nullcontext()
+    with ctx:
+        with open(ca_filename, "w+") as ca_out:
+            ca_out.write(serverCaCert)
+        with open(cert_filename, "w+") as ephemeral_out:
+            ephemeral_out.write(ephemeralCert)
+        fd = os.open(
+            key_filename, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600
+        )
+        try:
+            if hasattr(os, "fchmod"):
+                os.fchmod(fd, 0o600)
+            priv_out = os.fdopen(fd, "wb")
+        except BaseException:
+            os.close(fd)
+            raise
+        with priv_out:
+            priv_out.write(priv_key)
 
 
 async def write_to_file(

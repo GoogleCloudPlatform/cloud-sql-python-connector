@@ -14,6 +14,12 @@ See the License for the specific language governing permissions and
 limitations under the License.
 """
 
+import asyncio
+import os
+import stat
+import threading
+from unittest.mock import patch
+
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
 import pytest
@@ -105,5 +111,71 @@ def test_iptypes_from_str() -> None:
     assert IPTypes._from_str("public") == IPTypes.PUBLIC
     assert IPTypes._from_str("private") == IPTypes.PRIVATE
     assert IPTypes._from_str("psc") == IPTypes.PSC
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(os.name == "nt", reason="POSIX file modes not applicable on Windows")
+async def test_write_to_file_private_key_permissions() -> None:
+    """Test that write_to_file creates priv.pem with 0o600 permissions."""
+    priv_pem, _ = await utils.generate_keys()
+    old_umask = os.umask(0o022)
+    try:
+        async with utils.AsyncTemporaryDirectory() as tmpdir:
+            _, _, key_filename = await utils.write_to_file(
+                tmpdir, "CA", "CERT", priv_pem
+            )
+            mode = stat.S_IMODE(os.stat(key_filename).st_mode)
+            assert mode == 0o600
+        assert not os.path.exists(tmpdir)
+        assert os.path.normpath(tmpdir) not in utils._TEMP_DIR_LOCKS
+    finally:
+        os.umask(old_umask)
+
+
+@pytest.mark.asyncio
+async def test_write_to_file_cancellation_waits_before_cleanup() -> None:
+    """Test that AsyncTemporaryDirectory.__aexit__ waits for an in-flight
+    write_to_file() on cancellation so priv.pem is never left behind."""
+    priv_pem, _ = await utils.generate_keys()
+    write_started = threading.Event()
+    allow_priv_write = threading.Event()
+    captured_dir: list[str] = []
+    orig_os_open = os.open
+
+    def delayed_os_open(
+        path: str, flags: int, mode: int = 0o777, *args: object, **kwargs: object
+    ) -> int:
+        if captured_dir and os.path.normpath(path) == os.path.normpath(
+            os.path.join(captured_dir[0], "priv.pem")
+        ):
+            write_started.set()
+            allow_priv_write.wait(timeout=5.0)
+        return orig_os_open(path, flags, mode, *args, **kwargs)
+
+    async def worker() -> None:
+        async with utils.AsyncTemporaryDirectory() as tmpdir:
+            captured_dir.append(tmpdir)
+            await utils.write_to_file(tmpdir, "CA", "CERT", priv_pem)
+
+    with patch("os.open", side_effect=delayed_os_open):
+        task = asyncio.create_task(worker())
+        try:
+            await asyncio.wait_for(
+                asyncio.to_thread(write_started.wait), timeout=5.0
+            )
+            task.cancel()
+            # Give __aexit__ a chance to enter cleanup and block on the directory lock.
+            await asyncio.sleep(0.05)
+            assert captured_dir
+            assert os.path.isdir(captured_dir[0])
+        finally:
+            allow_priv_write.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    leaked_dir = captured_dir[0]
+    assert not os.path.exists(os.path.join(leaked_dir, "priv.pem"))
+    assert not os.path.exists(leaked_dir)
+    assert os.path.normpath(leaked_dir) not in utils._TEMP_DIR_LOCKS
 
 
