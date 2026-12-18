@@ -33,6 +33,7 @@ from google.cloud.sql.connector.postgres_connection import PostgresConnection
 from google.cloud.sql.connector.resolver import DefaultResolver
 from google.cloud.sql.connector.resolver import DnsResolver
 from google.cloud.sql.connector.resolver import is_instance_dns_name
+from google.cloud.sql.connector.telemetry import InstrumentedSocket
 
 logger = logging.getLogger(name=__name__)
 
@@ -47,7 +48,9 @@ class MonitoredCache(ConnectionInfoCache):
         self.resolver = resolver
         self.cache = cache
         self.domain_name_ticker: asyncio.Task | None = None
-        self.sockets: list[socket.socket | ssl.SSLSocket | PostgresConnection] = []
+        self.sockets: list[
+            socket.socket | ssl.SSLSocket | PostgresConnection | InstrumentedSocket
+        ] = []
 
         # If domain name is configured for instance and failover period is set,
         # poll for DNS record changes.

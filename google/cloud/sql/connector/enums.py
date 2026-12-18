@@ -60,6 +60,33 @@ class IPTypes(Enum):
         return cls(ip_type_str.upper())
 
 
+class ComputePlatform(Enum):
+    """Supported GCP compute platforms for the compute_platform metric label.
+
+    The set of values is closed to keep the cardinality of the InstanceClient
+    monitored resource bounded.
+    """
+
+    GCE = "gce"
+    GKE = "gke"
+    CLOUD_RUN = "cloud_run"
+    APP_ENGINE = "app_engine"
+    CLOUD_FUNCTIONS = "cloud_functions"
+    AI_STUDIO = "ai_studio"
+
+    @classmethod
+    def _missing_(cls, value: object) -> None:
+        raise ValueError(
+            f"Incorrect value for compute_platform, got '{value}'. Want one of: "
+            f"{', '.join([repr(m.value) for m in cls])}."
+        )
+
+    @classmethod
+    def _from_str(cls, platform: str) -> ComputePlatform:
+        """Convert a compute platform string into ComputePlatform."""
+        return cls(platform.strip().lower())
+
+
 class DriverMapping(Enum):
     """Maps a given database driver to it's corresponding database engine."""
 

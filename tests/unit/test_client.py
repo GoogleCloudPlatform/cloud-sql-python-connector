@@ -207,6 +207,41 @@ async def test_cloud_sql_error_messages_get_metadata(
         await client.close()
 
 
+async def test_cloud_sql_error_preserves_403_rate_limit_reason(
+    fake_credentials: Credentials,
+) -> None:
+    from google.cloud.sql.connector.telemetry import classify_dial_error
+    from google.cloud.sql.connector.telemetry import PART_CLIENT_TO_PROXY
+    from google.cloud.sql.connector.telemetry import STATUS_RESOURCE_EXHAUSTED
+
+    client = CloudSQLClient(
+        sqladmin_api_endpoint="https://sqladmin.googleapis.com",
+        quota_project=None,
+        credentials=fake_credentials,
+    )
+    get_url = "https://sqladmin.googleapis.com/sql/v1beta4/projects/my-project/instances/my-instance/connectSettings"
+    resp_body = {
+        "error": {
+            "code": 403,
+            "message": "Quota exceeded for quota metric.",
+            "errors": [{"reason": "rateLimitExceeded", "domain": "usageLimits"}],
+        }
+    }
+    with aioresponses() as mocked:
+        mocked.get(get_url, status=403, payload=resp_body, repeat=True)
+        with pytest.raises(ClientResponseError) as exc_info:
+            await client._get_metadata("my-project", "my-region", "my-instance")
+        assert exc_info.value.status == 403
+        assert getattr(exc_info.value, "errors", None) == [
+            {"reason": "rateLimitExceeded", "domain": "usageLimits"}
+        ]
+        assert classify_dial_error(exc_info.value) == (
+            PART_CLIENT_TO_PROXY,
+            STATUS_RESOURCE_EXHAUSTED,
+        )
+        await client.close()
+
+
 async def test_get_metadata_error_parsing_json(
     fake_credentials: Credentials,
 ) -> None:

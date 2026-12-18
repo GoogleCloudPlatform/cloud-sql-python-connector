@@ -15,9 +15,12 @@
 from __future__ import annotations
 
 import asyncio
+import gc
 import queue
 import socket
+import threading
 import time
+from typing import Any
 from unittest.mock import AsyncMock
 from unittest.mock import MagicMock
 from unittest.mock import patch
@@ -28,10 +31,15 @@ import grpc
 import pytest
 
 from google.cloud import sqladmin_v1beta4
+from google.cloud.sql.connector.enums import IPTypes
+from google.cloud.sql.connector.exceptions import CloudSQLIPTypeError
+from google.cloud.sql.connector.sqldata_client import _finalize_sqldata_socket
 from google.cloud.sql.connector.sqldata_client import _RequestQueue
 from google.cloud.sql.connector.sqldata_client import is_resource_exhausted_error
 from google.cloud.sql.connector.sqldata_client import SqlDataClient
 from google.cloud.sql.connector.sqldata_client import SqlDataSocket
+from google.cloud.sql.connector.telemetry import drain_gc_close_callbacks
+from google.cloud.sql.connector.telemetry import UNKNOWN_VALUE
 
 
 class MockRpcError(grpc.RpcError):
@@ -352,16 +360,22 @@ def test_sqldata_socket_reader_loop_messages():
 
     mock_response_stream.__iter__.side_effect = stream_messages
 
+    on_close = MagicMock()
     sock = SqlDataSocket(
         request_queue=req_queue,
         response_stream=mock_response_stream,
         grpc_client=mock_grpc_client,
         on_success=MagicMock(),
+        on_close=on_close,
     )
 
     time.sleep(0.1)
-    assert sock._closed is True
+    assert sock._server_terminated is True
+    assert sock._closed is False
+    on_close.assert_not_called()
     sock.close()
+    assert sock._closed is True
+    on_close.assert_called_once()
 
 
 def test_sqldata_socket_reader_loop_resource_exhausted():
@@ -1074,4 +1088,282 @@ async def test_sqldata_client_unavailable_does_not_fallback():
         )
     on_fallback.assert_not_called()
     get_conn_info.assert_not_called()
+    await client.close()
+
+
+def test_sqldata_socket_close_before_recv_reports_initial_error_before_close() -> None:
+    events: list[str] = []
+    rpc_err = MockRpcError(grpc.StatusCode.FAILED_PRECONDITION)
+
+    def stream_err():
+        raise rpc_err
+        yield  # pragma: no cover
+
+    mock_response_stream = MagicMock()
+    mock_response_stream.__iter__.side_effect = stream_err
+
+    def on_initial_error(err: Exception) -> None:
+        events.append(f"err:{err.code()}")  # type: ignore[attr-defined]
+        raise RuntimeError("callback error swallowed")
+
+    def on_close() -> None:
+        events.append("close")
+
+    sock = SqlDataSocket(
+        request_queue=_RequestQueue(),
+        response_stream=mock_response_stream,
+        on_initial_error=on_initial_error,
+        on_close=on_close,
+        fallback_fn=lambda: MagicMock(),
+    )
+    time.sleep(0.05)
+    # Close BEFORE calling recv() -> must report initial error before on_close
+    sock.close()
+    assert events == ["err:StatusCode.FAILED_PRECONDITION", "close"]
+
+
+def test_sqldata_socket_gc_finalizer_and_helper_error_handling() -> None:
+    drain_gc_close_callbacks()
+    events: list[str] = []
+    mock_stream = MagicMock()
+    mock_stream.__iter__.side_effect = lambda: iter([])
+
+    sock = SqlDataSocket(
+        request_queue=_RequestQueue(),
+        response_stream=mock_stream,
+        on_close=lambda: events.append("gc_close"),
+    )
+    sock._reader_thread.join(timeout=1.0)
+    del sock
+    gc.collect()
+    # Deferred outside GC to avoid OTel lock self-deadlock
+    assert events == []
+    drain_gc_close_callbacks()
+    assert events == ["gc_close"]
+
+    # Direct unit test of _finalize_sqldata_socket swallowing errors on all steps
+    bad_q = MagicMock()
+    bad_q.close.side_effect = RuntimeError("q err")
+    bad_stream = MagicMock()
+    bad_stream.cancel.side_effect = RuntimeError("cancel err")
+    bad_init_err = MagicMock(side_effect=RuntimeError("init err"))
+    bad_close = MagicMock(side_effect=RuntimeError("close err"))
+    state = {
+        "first_read_done": False,
+        "error": RuntimeError("stream err"),
+        "initial_error_reported": False,
+    }
+    _finalize_sqldata_socket(
+        bad_q, bad_stream, bad_init_err, bad_close, state, threading.Lock()
+    )
+    drain_gc_close_callbacks()
+    bad_init_err.assert_called_once()
+    bad_close.assert_called_once()
+    assert state["initial_error_reported"] is True
+
+
+def test_sqldata_socket_transparent_fallback_calls_on_fallback_error() -> None:
+    rpc_err = MockRpcError(grpc.StatusCode.FAILED_PRECONDITION)
+
+    def stream_err():
+        raise rpc_err
+        yield  # pragma: no cover
+
+    mock_stream = MagicMock()
+    mock_stream.__iter__.side_effect = stream_err
+    on_fallback_error = MagicMock()
+    mock_direct = MagicMock(spec=socket.socket)
+    mock_direct.recv.return_value = b"ok"
+
+    sock = SqlDataSocket(
+        request_queue=_RequestQueue(),
+        response_stream=mock_stream,
+        on_fallback_error=on_fallback_error,
+        fallback_fn=lambda: mock_direct,
+    )
+    try:
+        assert sock.recv(2) == b"ok"
+        on_fallback_error.assert_called_once_with(rpc_err)
+    finally:
+        sock.close()
+
+
+@pytest.mark.asyncio
+async def test_sqldata_client_fallback_error_accounting_no_double_count() -> None:
+    creds = MagicMock(spec=Credentials)
+    client = SqlDataClient(endpoint="sqladmin.googleapis.com", credentials=creds)
+
+    # 1. Empty targets inside deferred fallback_fn -> on_direct_error called ONCE with UNKNOWN_VALUE
+    rpc_err = MockRpcError(grpc.StatusCode.FAILED_PRECONDITION)
+
+    def _deferred_fail():
+        raise rpc_err
+        yield  # pragma: no cover
+
+    mock_grpc_client = MagicMock()
+    mock_stream = MagicMock()
+    mock_stream.__iter__.side_effect = _deferred_fail
+    mock_grpc_client.transport.stream_sql_data.return_value = mock_stream
+
+    mock_conn_info = MagicMock()
+    mock_conn_info.database_version = "POSTGRES_16"
+    mock_conn_info.get_preferred_ips.side_effect = CloudSQLIPTypeError("no ips")
+    get_conn_info = AsyncMock(return_value=mock_conn_info)
+
+    direct_errors: list[tuple] = []
+
+    def on_direct_error(
+        err: Exception, ip_type: IPTypes | str, db_ver: str, start: float, is_ref: bool
+    ) -> None:
+        direct_errors.append((err, ip_type, db_ver, is_ref))
+
+    with patch(
+        "google.cloud.sqladmin_v1beta4.SqlDataServiceClient",
+        return_value=mock_grpc_client,
+    ):
+        sock = await client.connect(
+            instance_connection_name="proj:region:inst",
+            region="region",
+            project="proj",
+            get_conn_info=get_conn_info,
+            enable_iam_auth=False,
+            on_fallback=MagicMock(),
+            is_fallback_cached=lambda _: False,
+            on_direct_error=on_direct_error,
+        )
+        loop = asyncio.get_running_loop()
+        with pytest.raises(ValueError, match="No direct fallback"):
+            await loop.run_in_executor(None, sock.recv, 16)
+        sock.close()
+
+    assert len(direct_errors) == 1
+    assert direct_errors[0][1] == UNKNOWN_VALUE
+    assert direct_errors[0][2] == "POSTGRES_16"
+    assert direct_errors[0][3] is False
+
+    # 2. create_ssl_context failure -> on_direct_error called ONCE with resolved IP type
+    direct_errors.clear()
+    mock_conn_info2 = MagicMock()
+    mock_conn_info2.database_version = "MYSQL_8_0"
+    mock_conn_info2.get_preferred_ips.side_effect = (
+        lambda t: ["1.2.3.4"] if t == IPTypes.PUBLIC else []
+    )
+    mock_conn_info2.create_ssl_context = AsyncMock(
+        side_effect=RuntimeError("ssl ctx failed")
+    )
+    with pytest.raises(RuntimeError, match="ssl ctx failed"):
+        await client.connect(
+            instance_connection_name="proj:region:inst",
+            region="region",
+            project="proj",
+            get_conn_info=AsyncMock(return_value=mock_conn_info2),
+            enable_iam_auth=False,
+            on_fallback=MagicMock(),
+            is_fallback_cached=lambda _: True,
+            on_direct_error=on_direct_error,
+        )
+    assert len(direct_errors) == 1
+    assert direct_errors[0][1] == IPTypes.PUBLIC
+    assert direct_errors[0][2] == "MYSQL_8_0"
+    assert direct_errors[0][3] is False
+
+    # 3. wrap_socket failure closes raw_sock and reports on_direct_error
+    direct_errors.clear()
+    mock_ssl_ctx = MagicMock()
+    mock_ssl_ctx.wrap_socket.side_effect = OSError("handshake fail")
+    mock_conn_info2.create_ssl_context = AsyncMock(return_value=mock_ssl_ctx)
+    mock_raw = MagicMock(spec=socket.socket)
+    with (
+        patch("socket.create_connection", return_value=mock_raw),
+        pytest.raises(OSError, match="handshake fail"),
+    ):
+        await client.connect(
+            instance_connection_name="proj:region:inst",
+            region="region",
+            project="proj",
+            get_conn_info=AsyncMock(return_value=mock_conn_info2),
+            enable_iam_auth=False,
+            on_fallback=MagicMock(),
+            is_fallback_cached=lambda _: True,
+            on_direct_error=on_direct_error,
+        )
+    mock_raw.close.assert_called_once()
+    assert len(direct_errors) == 1
+    assert direct_errors[0][1] == IPTypes.PUBLIC
+
+    # 4. fallback_fn timeout before get_direct_socket_sync_factory raises -> reports ONCE
+    direct_errors.clear()
+    mock_stream2 = MagicMock()
+    mock_stream2.__iter__.side_effect = _deferred_fail
+    mock_grpc_client.transport.stream_sql_data.return_value = mock_stream2
+
+    async def _slow_get_conn_info() -> Any:
+        await asyncio.sleep(0.5)
+        return mock_conn_info2
+
+    with patch(
+        "google.cloud.sqladmin_v1beta4.SqlDataServiceClient",
+        return_value=mock_grpc_client,
+    ):
+        sock2 = await client.connect(
+            instance_connection_name="proj:region:inst",
+            region="region",
+            project="proj",
+            get_conn_info=_slow_get_conn_info,
+            enable_iam_auth=False,
+            on_fallback=MagicMock(),
+            is_fallback_cached=lambda _: False,
+            connect_timeout=0.05,
+            on_direct_error=on_direct_error,
+        )
+        loop = asyncio.get_running_loop()
+        with pytest.raises(ValueError, match="No direct fallback"):
+            await loop.run_in_executor(None, sock2.recv, 16)
+        sock2.close()
+    assert len(direct_errors) == 1
+    assert direct_errors[0][1] == UNKNOWN_VALUE
+    assert direct_errors[0][3] is False
+
+    await client.close()
+
+
+@pytest.mark.asyncio
+async def test_sqldata_client_abandoned_socket_is_gc_collected() -> None:
+    """Verify SqlDataClient does not strongly pin SqlDataSocket via WeakSet or on_close."""
+    creds = MagicMock(spec=Credentials)
+    client = SqlDataClient(endpoint="sqladmin.googleapis.com", credentials=creds)
+
+    mock_grpc_client = MagicMock()
+    mock_stream = MagicMock()
+    mock_stream.__iter__.side_effect = lambda: iter([])
+    mock_grpc_client.transport.stream_sql_data.return_value = mock_stream
+
+    closed_events: list[str] = []
+
+    with patch(
+        "google.cloud.sqladmin_v1beta4.SqlDataServiceClient",
+        return_value=mock_grpc_client,
+    ):
+        sock = await client.connect(
+            instance_connection_name="proj:region:inst",
+            region="region",
+            project="proj",
+            get_conn_info=AsyncMock(),
+            enable_iam_auth=False,
+            on_fallback=MagicMock(),
+            is_fallback_cached=lambda _: False,
+            on_socket_close=lambda: closed_events.append("closed"),
+        )
+        assert isinstance(sock, SqlDataSocket)
+        assert sock in client._active_sockets
+        sock._reader_thread.join(timeout=1.0)
+        # Drop caller reference without calling sock.close()
+        del sock
+        gc.collect()
+
+    # Callback is queued during GC and executes when drained
+    assert closed_events == []
+    drain_gc_close_callbacks()
+    assert closed_events == ["closed"]
+    assert len(client._active_sockets) == 0
     await client.close()
