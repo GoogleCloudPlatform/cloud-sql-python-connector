@@ -14,6 +14,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import datetime
 from unittest.mock import AsyncMock
 from unittest.mock import MagicMock
@@ -28,6 +29,7 @@ import pytest
 
 from google.cloud.sql.connector.client import CloudSQLClient
 from google.cloud.sql.connector.client import DEFAULT_SERVICE_ENDPOINT
+from google.cloud.sql.connector.connection_name import ConnectionName
 from google.cloud.sql.connector.utils import generate_keys
 from google.cloud.sql.connector.version import __version__ as version
 
@@ -104,6 +106,55 @@ async def test_get_ephemeral(fake_client: CloudSQLClient) -> None:
     )
     assert isinstance(client_cert, str)
     assert expiration > datetime.datetime.now(datetime.UTC)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "cancel_refresh", [True, False], ids=["cancel", "metadata_error"]
+)
+async def test_get_connection_info_drains_certificate_request(
+    fake_client: CloudSQLClient, cancel_refresh: bool
+) -> None:
+    """A refresh must finish cancelling the certificate request before it exits."""
+    loop = asyncio.get_running_loop()
+    keys = loop.create_future()
+    keys.set_result((b"private", "public"))
+    metadata = loop.create_future()
+    started = loop.create_future()
+
+    async def get_metadata(*args: object) -> None:
+        await metadata
+
+    async def get_ephemeral(*args: object) -> None:
+        started.set_result(asyncio.current_task())
+        try:
+            await asyncio.Future()
+        finally:
+            # Give the request asynchronous cleanup to finish after cancellation.
+            await asyncio.sleep(0)
+
+    with (
+        patch.object(fake_client, "_get_metadata", side_effect=get_metadata),
+        patch.object(fake_client, "_get_ephemeral", side_effect=get_ephemeral),
+    ):
+        name = ConnectionName("test-project", "test-region", "test-instance")
+        refresh = asyncio.create_task(
+            fake_client.get_connection_info(name, keys, False)
+        )
+        certificate = await asyncio.wait_for(started, timeout=5)
+        try:
+            if cancel_refresh:
+                refresh.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await refresh
+            else:
+                metadata.set_exception(ValueError("metadata failed"))
+                with pytest.raises(ValueError, match="metadata failed"):
+                    await refresh
+            assert certificate.cancelled()
+        finally:
+            certificate.cancel()
+            await asyncio.gather(certificate, return_exceptions=True)
 
 
 @pytest.mark.asyncio
