@@ -1,6 +1,6 @@
 certifi==2026.11.20
 cryptography==51.0.1
-filelock==4.6.2
+filelock==4.7.0
 google-auth==2.63.7
 google-cloud-sql==0.1.6
 idna==3.22
