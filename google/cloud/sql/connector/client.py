@@ -448,9 +448,11 @@ class CloudSQLClient:
                     "automatic IAM authentication. It is only supported with "
                     "Cloud SQL Postgres or MySQL instances."
                 )
-        except Exception:
-            # cancel ephemeral cert task if exception occurs before it is awaited
+        except BaseException:
+            # Cancellation while awaiting metadata also leaves the certificate
+            # request running. Drain it without masking the original exception.
             ephemeral_task.cancel()
+            await asyncio.gather(ephemeral_task, return_exceptions=True)
             raise
 
         ephemeral_cert, expiration = await ephemeral_task
